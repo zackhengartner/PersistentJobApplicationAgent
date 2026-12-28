@@ -42,10 +42,10 @@ The first slice uses local forms with ordinary text controls, native selects, an
 - [x] P1.06 Verified action journal with per-run binding deduplication and interrupted-run history.
 - [x] P1.07 Bounded stale-observation retries, browser timeouts, observation/action and graph recursion budgets.
 - [x] P1.08 Multi-step fixture, conditional city field, repeated education and employment records, separate review screen.
-- [ ] P1.09 Manual login/CAPTCHA/consent handoff.
-- [ ] P1.10 Manual submission handoff and read-only fixture confirmation.
-- [ ] P1.11 Restart and interruption tests (separate-process waiting/resume, isolation, cancellation, abandoned-run recovery and abrupt worker termination implemented; uncertain-submit case pending).
-- [ ] P1.12 Architecture, transitions and test report updates.
+- [x] P1.09 Controlled manual login/CAPTCHA/consent handoff with live-browser re-observation.
+- [x] P1.10 Explicit review-hash manual submission handoff and read-only confirmation on owned fixture.
+- [x] P1.11 Restart and interruption tests (waiting/resume, isolation, cancellation, abandoned-run recovery, abrupt worker termination and uncertain fixture outcomes).
+- [x] P1.12 Architecture, transitions and test report updates.
 
 `uv add langgraph-checkpoint-sqlite --python 3.12` resolved version 3.2.0 and regenerated the lockfile. `python -m pytest -x` returned **18 passed in 41.66s**. The new integration test invokes the CLI in separate processes and verifies that the checkpoint omits raw binding values, the request belongs to its application, identical duplicate answers are safe, conflicting answers are rejected, and the resumed application reaches verified review with the same thread ID. Crash recovery from an active browser operation remains pending.
 
@@ -58,3 +58,5 @@ Development tooling: Ruff 0.17.8 and mypy 2.5.0 are locked development dependenc
 Multi-step and bounded recovery: `ruff check src tests` and `mypy src/job_agent` passed. `python -m pytest -x` returned **26 passed in 71.98s**. New browser tests exercise conditional controls, repeated records with duplicate labels and stable IDs, a separate review screen, a missing required second-step question, stale field ID re-observation, existing-value conflict preservation, retry exhaustion and rejection of a submit-type navigation button.
 
 Reusable answer memory: Ruff and mypy passed (12 source files); `python -m pytest -x` returned **29 passed in 65.31s**. Tests verify explicit approval, exact question wording, URL and revision scope, expiry, application-specific defaults, remembered-answer browser review provenance and invalidation of a review after revocation.
+
+Manual handoff and controlled confirmation: Ruff and mypy passed (13 source files); `python -m pytest -x` returned **36 passed in 78.75s**. Tests verify that login, CAPTCHA and consent fixtures pause before protected controls are written and proceed after simulated human intervention and live re-observation. The manual submission fixture checks the exact review hash, rebuilds the draft, requires a simulated human fixture action for confirmation, rejects altered review values and records closed/abandoned handoffs as uncertain. The full Phase 1 exit is now verified against local synthetic fixtures. Real employer forms and account sessions remain outside this milestone.

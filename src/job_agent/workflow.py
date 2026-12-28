@@ -6,7 +6,11 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from job_agent.browser import FixtureGateway, StaleObservationError
+from job_agent.browser import (
+    FixtureGateway,
+    ManualHandoffRequired,
+    StaleObservationError,
+)
 from job_agent.mapping import Binding, FieldObservation
 from job_agent.profile import ApplicantProfile
 
@@ -21,6 +25,7 @@ class ApplicationState(TypedDict, total=False):
     rounds: int
     action_count: int
     retries: int
+    manual_handoff: bool
 
 
 def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
@@ -30,15 +35,18 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
         raise ValueError("Workflow and gateway must use the same pinned profile")
     def initialize(state: ApplicationState) -> ApplicationState:
         return {"fields": [], "bindings": [], "current_bindings": [], "missing": [],
-                "status": "RUNNING", "rounds": 0, "action_count": 0, "retries": 0}
+                "status": "RUNNING", "rounds": 0, "action_count": 0, "retries": 0, "manual_handoff": False}
 
     def observe(state: ApplicationState) -> ApplicationState:
+        blockers = gateway.manual_blockers()
+        if blockers:
+            return {"fields": [], "missing": blockers, "status": "WAITING_FOR_INPUT", "manual_handoff": True}
         rounds = state["rounds"] + 1
         if rounds > 8:
             raise ValueError("Application observation budget exceeded")
         return {"fields": [field.model_dump() for field in gateway.observe()],
                 "step_id": gateway.current_step(), "rounds": rounds,
-                "status": "REVIEW_SCREEN" if gateway.at_review() else "RUNNING"}
+                "status": "REVIEW_SCREEN" if gateway.at_review() else "RUNNING", "manual_handoff": False}
 
     def reference(binding: Binding) -> dict:
         return binding.model_dump(exclude={"value"})
@@ -87,6 +95,10 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
                     record_action(binding.fact_key, binding.label)
         except (StaleObservationError, PlaywrightTimeoutError):
             return retry(state, attempts)
+        except ManualHandoffRequired as handoff:
+            gateway.reobserve()
+            return {"status": "WAITING_FOR_INPUT", "manual_handoff": True, "missing": handoff.reasons,
+                    "action_count": attempts}
         return {"action_count": attempts, "status": "VALIDATE"}
 
     def retry(state: ApplicationState, actions: int) -> ApplicationState:
@@ -97,6 +109,10 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
         return {"status": "REOBSERVE", "retries": retries, "action_count": actions}
 
     def validate(state: ApplicationState) -> ApplicationState:
+        blockers = gateway.manual_blockers()
+        if blockers:
+            gateway.reobserve()
+            return {"status": "WAITING_FOR_INPUT", "manual_handoff": True, "missing": blockers}
         try:
             current_fields = gateway.observe()
             bindings = [resolve(ref, current_fields) for ref in state["current_bindings"]]
@@ -126,7 +142,11 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
         return {"bindings": completed, "missing": list(dict.fromkeys(missing)), "status": status}
 
     def advance(state: ApplicationState) -> ApplicationState:
-        gateway.advance()
+        try:
+            gateway.advance()
+        except ManualHandoffRequired as handoff:
+            gateway.reobserve()
+            return {"status": "WAITING_FOR_INPUT", "manual_handoff": True, "missing": handoff.reasons}
         return {"status": "RUNNING"}
 
     def finalize(state: ApplicationState) -> ApplicationState:
@@ -138,10 +158,13 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
         return {"status": "READY_FOR_REVIEW", "missing": []}
 
     def await_input(state: ApplicationState) -> ApplicationState:
-        response = interrupt({"status": state["status"], "missing": state["missing"]})
-        if response != {"reobserve": True}:
-            raise ValueError("Invalid resume command")
-        return {"status": "RUNNING"}
+        response = interrupt({"status": state["status"], "missing": state["missing"],
+                              "manual_handoff": state.get("manual_handoff", False)})
+        if response == {"reobserve": True, "same_session": True} and state.get("manual_handoff", False):
+            return {"status": "RESUME_LIVE", "rounds": 0, "action_count": 0, "retries": 0}
+        if response == {"reobserve": True}:
+            return {"status": "RUNNING"}
+        raise ValueError("Invalid resume command")
 
     graph = StateGraph(ApplicationState)
     graph.add_node("initialize", initialize)
@@ -153,17 +176,19 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
     graph.add_node("finalize", finalize)
     graph.add_edge(START, "initialize")
     graph.add_edge("initialize", "observe")
+    waiting = "await_input" if checkpointer is not None else END
     graph.add_conditional_edges("observe", lambda state: state["status"],
-                                {"REVIEW_SCREEN": "finalize", "RUNNING": "plan"})
+                                {"REVIEW_SCREEN": "finalize", "RUNNING": "plan", "WAITING_FOR_INPUT": waiting})
     graph.add_edge("plan", "execute")
     graph.add_conditional_edges("execute", lambda state: state["status"],
-                                {"REOBSERVE": "observe", "VALIDATE": "validate"})
-    graph.add_edge("advance", "observe")
+                                {"REOBSERVE": "observe", "VALIDATE": "validate", "WAITING_FOR_INPUT": waiting})
+    graph.add_conditional_edges("advance", lambda state: state["status"], {"RUNNING": "observe", "WAITING_FOR_INPUT": waiting})
     graph.add_edge("finalize", END)
     if checkpointer is not None:
         graph.add_node("await_input", await_input)
-        graph.add_edge("await_input", "initialize")
+        graph.add_conditional_edges("await_input", lambda state: state["status"],
+                                    {"RUNNING": "initialize", "RESUME_LIVE": "observe"})
     graph.add_conditional_edges("validate", lambda state: state["status"],
-                                {"WAITING_FOR_INPUT": "await_input" if checkpointer else END,
+                                {"WAITING_FOR_INPUT": waiting,
                                  "REOBSERVE": "observe", "ADVANCE": "advance", "FINALIZE": "finalize"})
     return graph.compile(checkpointer=checkpointer)

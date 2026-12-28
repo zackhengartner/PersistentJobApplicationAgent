@@ -13,8 +13,9 @@ from playwright.sync_api import sync_playwright
 
 from job_agent.adapters import AdapterRegistry
 from job_agent.answers import ApprovedAnswer
-from job_agent.browser import origin
+from job_agent.browser import origin, restrict_fixture_requests
 from job_agent.locking import application_lock
+from job_agent.manual_submit import manual_handoff
 from job_agent.profile import ApplicantProfile
 from job_agent.review import build_review
 from job_agent.storage import ApplicationStore
@@ -29,24 +30,13 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
                 application_id: str | None = None,
                 resume: bool = False,
                 recover: bool = False,
-                approved_answers: tuple[ApprovedAnswer, ...] = ()) -> dict:
-    approved_origin = origin(url)
-
-    def allow_fixture(route):
-        try:
-            allowed = origin(route.request.url) == approved_origin and route.request.method == "GET"
-        except ValueError:
-            allowed = False
-        if allowed:
-            route.continue_()
-        else:
-            route.abort()
-
+                approved_answers: tuple[ApprovedAnswer, ...] = (),
+                record_resume: Callable[[], tuple[ApplicantProfile, str, tuple[ApprovedAnswer, ...]]] | None = None) -> dict:
     checkpoint_context = SqliteSaver.from_conn_string(str(checkpoint_path)) if checkpoint_path else nullcontext(None)
     with checkpoint_context as checkpointer, sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless)
         context = browser.new_context(service_workers="block")
-        context.route("**/*", allow_fixture)
+        restrict_fixture_requests(context, url)
         page = context.new_page()
         page.set_default_timeout(5000)
         page.set_default_navigation_timeout(15000)
@@ -61,15 +51,33 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
                 graph_input = Command(resume={"reobserve": True})
             elif snapshot.values or snapshot.next:
                 raise ValueError("Checkpoint is not waiting at a supported human-input boundary")
-        result = graph.invoke(graph_input, config)
-        summary = {"status": result["status"], "missing": result["missing"],
-                   "filled": [b["fact_key"] for b in result["bindings"]]}
-        if record_result is not None:
-            review = build_review(profile, url, page.title(), result["bindings"], approved_answers) if result["status"] == "READY_FOR_REVIEW" else None
-            summary["status"] = record_result(result["status"], result["missing"], review)
-        print(json.dumps(summary, indent=2))
-        if not headless:
-            input("Inspect the draft in the browser. Press Enter to close it. ")
+        for manual_attempt in range(4):
+            result = graph.invoke(graph_input, config)
+            summary = {"status": result["status"], "missing": result["missing"],
+                       "filled": [b["fact_key"] for b in result["bindings"]]}
+            if result.get("manual_handoff"):
+                summary["manual_handoff"] = True
+            if record_result is not None:
+                review = build_review(profile, url, page.title(), result["bindings"], approved_answers) if result["status"] == "READY_FOR_REVIEW" else None
+                summary["status"] = record_result(result["status"], result["missing"], review)
+            print(json.dumps(summary, indent=2))
+            if headless:
+                break
+            if not result.get("manual_handoff"):
+                input("Inspect the draft in the browser. Press Enter to close it. ")
+                break
+            if manual_attempt == 3 or (not checkpointer and result["bindings"]):
+                input("Manual handoff remains pending. Press Enter to close the browser. ")
+                break
+            if input("Complete the manual step yourself, then type continue to recheck, or press Enter to close: ").strip().casefold() != "continue":
+                break
+            if record_resume is not None:
+                profile, resumed_url, approved_answers = record_resume()
+                if resumed_url != url:
+                    raise ValueError("Application URL changed during manual intervention")
+            gateway = AdapterRegistry().open(page, url, profile, document_root, approved_answers)
+            graph = build_workflow(gateway, profile, record_action, checkpointer)
+            graph_input = Command(resume={"reobserve": True, "same_session": True}) if checkpointer else {}
         browser.close()
         return summary
 
@@ -115,9 +123,13 @@ def main() -> None:
     review.add_argument("application_id")
     cancel = commands.add_parser("cancel", help="Cancel a paused or prepared application")
     cancel.add_argument("application_id")
+    handoff = commands.add_parser("handoff", help="Open a verified synthetic draft for manual submission")
+    handoff.add_argument("application_id")
+    handoff.add_argument("review_hash")
+    handoff.add_argument("--document-root", type=Path)
 
     arguments = sys.argv[1:]
-    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "resume", "recover", "answer", "remember", "answers", "forget-answer", "show", "review", "cancel"}:
+    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "resume", "recover", "answer", "remember", "answers", "forget-answer", "show", "review", "cancel", "handoff"}:
         arguments.insert(0, "demo")
     args = parser.parse_args(arguments)
     if args.command == "demo":
@@ -137,6 +149,9 @@ def main() -> None:
     elif args.command == "cancel":
         store.cancel(args.application_id)
         print("Application cancelled.")
+    elif args.command == "handoff":
+        status = manual_handoff(store, args.application_id, args.review_hash, args.document_root)
+        print(json.dumps({"status": status}, indent=2))
     elif args.command == "answer":
         value = args.value if args.value is not None else getpass("Answer: ")
         store.answer(args.application_id, args.request_id, value)
@@ -152,7 +167,16 @@ def main() -> None:
         is_resume = args.command == "resume"
         is_recovery = args.command == "recover"
         with application_lock(args.database, args.application_id):
+            if is_recovery and store.show(args.application_id)["status"] == "WAITING_FOR_MANUAL_SUBMIT":
+                status = store.finish_manual_handoff(args.application_id, None)
+                print(json.dumps({"status": status}, indent=2))
+                return
             profile, url = store.begin(args.application_id, resume=is_resume, recover=is_recovery)
+
+            def continue_manual():
+                resumed_profile, resumed_url = store.begin(args.application_id, resume=True)
+                return resumed_profile, resumed_url, store.approved_answers(args.application_id)
+
             try:
                 run_browser(profile, url, args.headless,
                             lambda fact, label: store.record_action(args.application_id, fact, label),
@@ -161,7 +185,8 @@ def main() -> None:
                             checkpoint_path=args.database.with_suffix(".checkpoints.sqlite3"),
                             application_id=args.application_id,
                             resume=is_resume, recover=is_recovery,
-                            approved_answers=store.approved_answers(args.application_id))
+                            approved_answers=store.approved_answers(args.application_id),
+                            record_resume=continue_manual)
             except BaseException as error:
                 store.fail(args.application_id, type(error).__name__)
                 raise

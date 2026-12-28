@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Synthetic manual submission</title></head>
+<body>
+  <h1>Example Software — Manual submission fixture</h1>
+  <form>
+    <section data-harness-step="contact">
+      <p><label for="first">First name</label><input id="first" required></p>
+      <p><label for="email">Email address</label><input id="email" type="email" required></p>
+      <button type="button" data-harness-next="review">Continue to review</button>
+    </section>
+    <section data-harness-step="review" data-harness-review hidden>
+      <h2>Review synthetic application</h2>
+      <p id="summary"></p>
+      <button id="manual-submit" data-harness-manual-submit type="button" disabled>Submit synthetic fixture manually</button>
+    </section>
+    <section data-harness-step="confirmation" data-harness-confirmation="submitted" hidden>
+      <h2>Synthetic application received</h2>
+      <p>The fixture recorded a local test confirmation.</p>
+    </section>
+  </form>
+  <script>
+    const contact = document.querySelector('[data-harness-step=contact]');
+    const review = document.querySelector('[data-harness-step=review]');
+    const confirmation = document.querySelector('[data-harness-step=confirmation]');
+    const submit = document.querySelector('#manual-submit');
+    document.querySelector('[data-harness-next=review]').addEventListener('click', () => {
+      contact.hidden = true;
+      review.hidden = false;
+      document.querySelector('#summary').textContent = `${document.querySelector('#first').value} · ${document.querySelector('#email').value}`;
+    });
+    document.addEventListener('fixture:manual-review-approved', () => {
+      if (!review.hidden) submit.disabled = false;
+    });
+    submit.addEventListener('click', () => {
+      if (submit.disabled || review.hidden) return;
+      review.hidden = true;
+      confirmation.dataset.harnessReceipt = `synthetic-${crypto.randomUUID()}`;
+      confirmation.hidden = false;
+      submit.disabled = true;
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Synthetic manual handoff</title></head>
+<body>
+  <h1>Example Software — Manual handoff demonstration</h1>
+  <section id="login" data-harness-handoff="login" hidden>
+    <h2>Synthetic login gate</h2>
+    <label for="password">Example password (leave empty)</label><input id="password" type="password">
+    <button type="button" class="manual-continue">Complete synthetic login</button>
+  </section>
+  <section id="captcha" data-harness-handoff="captcha" hidden>
+    <h2>Synthetic CAPTCHA gate</h2>
+    <p>The fixture contains no challenge. This button represents a human completing one.</p>
+    <button type="button" class="manual-continue">Complete synthetic CAPTCHA</button>
+  </section>
+  <section id="consent" data-harness-handoff="consent" hidden>
+    <h2>Synthetic consent gate</h2>
+    <label><input type="checkbox" id="consent-check"> I acknowledge this is a local test.</label>
+    <button type="button" class="manual-continue">Continue after acknowledgement</button>
+  </section>
+  <form id="application" hidden>
+    <p><label for="first">First name</label><input id="first" required></p>
+    <p><label for="email">Email address</label><input id="email" type="email" required></p>
+    <button type="button" disabled>Submit (disabled synthetic fixture)</button>
+  </form>
+  <script>
+    const kind = new URLSearchParams(location.search).get('kind') || 'login';
+    const gate = document.getElementById(kind);
+    if (['login', 'captcha', 'consent'].includes(kind)) gate.hidden = false;
+    document.querySelectorAll('.manual-continue').forEach(button => {
+      button.addEventListener('click', () => {
+        if (kind === 'consent' && !document.querySelector('#consent-check').checked) return;
+        gate.hidden = true;
+        document.querySelector('#application').hidden = false;
+      });
+    });
+  </script>
+</body>
+</html>

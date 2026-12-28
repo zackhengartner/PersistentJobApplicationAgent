@@ -3,7 +3,7 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from job_agent.answers import ApprovedAnswer, canonical_question
 from job_agent.profile import ApplicantProfile, Personal
@@ -113,6 +113,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_answer_scope ON approved_answers(profil
 WHERE revoked_at IS NULL;
 """
 
+MIGRATION_6 = """
+CREATE TABLE IF NOT EXISTS submission_handoffs (
+    handoff_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL UNIQUE REFERENCES applications(application_id),
+    review_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    receipt TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -134,6 +146,8 @@ class ApplicationStore:
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (4, ?)", (utc_now(),))
             db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_5 + "\nCOMMIT;")
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (5, ?)", (utc_now(),))
+            db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_6 + "\nCOMMIT;")
+            db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (6, ?)", (utc_now(),))
 
     def connect(self):
         return DatabaseConnection(self.path)
@@ -180,15 +194,7 @@ class ApplicationStore:
             expected = "RUNNING" if recover else "WAITING_FOR_INPUT" if resume else "CREATED"
             if row["status"] != expected:
                 raise ValueError(f"Cannot start application in {row['status']} status")
-            profile = ApplicantProfile.model_validate_json(row["profile_json"])
-            answers = db.execute("""SELECT a.fact_key, a.answer_value FROM request_answers a
-                                    JOIN user_requests r ON a.request_id=r.request_id
-                                    WHERE r.application_id=?""", (application_id,)).fetchall()
-            data = profile.model_dump()
-            for answer in answers:
-                if answer["fact_key"] == "personal.phone" and profile.personal.phone is None:
-                    data["personal"]["phone"] = answer["answer_value"]
-            profile = ApplicantProfile.model_validate(data)
+            profile = self._profile_with_answers(db, application_id, row["profile_json"])
             if recover:
                 db.execute("UPDATE application_runs SET status='INTERRUPTED', finished_at=? WHERE application_id=? AND status='RUNNING'",
                            (utc_now(), application_id))
@@ -197,6 +203,17 @@ class ApplicationStore:
             db.execute("INSERT INTO application_runs VALUES (?, ?, 'RUNNING', ?, NULL)",
                        (str(uuid4()), application_id, utc_now()))
         return profile, row["application_url"]
+
+    def _profile_with_answers(self, db: sqlite3.Connection, application_id: str, profile_json: str) -> ApplicantProfile:
+        profile = ApplicantProfile.model_validate_json(profile_json)
+        answers = db.execute("""SELECT a.fact_key, a.answer_value FROM request_answers a
+                                JOIN user_requests r ON a.request_id=r.request_id
+                                WHERE r.application_id=?""", (application_id,)).fetchall()
+        data = profile.model_dump()
+        for answer in answers:
+            if answer["fact_key"] == "personal.phone" and profile.personal.phone is None:
+                data["personal"]["phone"] = answer["answer_value"]
+        return ApplicantProfile.model_validate(data)
 
     def answer(self, application_id: str, request_id: str, value: str) -> None:
         with self.connect() as db:
@@ -406,6 +423,59 @@ class ApplicationStore:
             review["payload"] = json.loads(payload)
             return review
 
+    def _ready_review(self, db: sqlite3.Connection, application_id: str, review_hash: str):
+        self._invalidate_expired_reviews(db)
+        row = db.execute("""SELECT a.status, a.application_url, r.state, r.payload_hash, r.payload_json, p.profile_json
+                            FROM applications a JOIN reviews r ON a.application_id=r.application_id
+                            JOIN profiles p ON a.profile_id=p.profile_id AND a.profile_revision=p.revision
+                            WHERE a.application_id=?""", (application_id,)).fetchone()
+        if row is None or row["status"] != "READY_FOR_REVIEW" or row["state"] != "READY":
+            raise ValueError("Application has no valid ready review")
+        actual_hash = hashlib.sha256(row["payload_json"].encode("utf-8")).hexdigest()
+        if actual_hash != row["payload_hash"] or review_hash != actual_hash:
+            raise ValueError("Reviewed payload hash does not match the requested handoff")
+        return row
+
+    def manual_context(self, application_id: str, review_hash: str) -> tuple[ApplicantProfile, str]:
+        with self.connect() as db:
+            row = self._ready_review(db, application_id, review_hash)
+            profile = self._profile_with_answers(db, application_id, row["profile_json"])
+            return profile, row["application_url"]
+
+    def start_manual_handoff(self, application_id: str, review_hash: str, rebuilt: dict) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self._ready_review(db, application_id, review_hash)
+            stored = json.loads(row["payload_json"])
+            del stored["application_id"]
+            for field in stored["fields"]:
+                del field["source"]
+            if rebuilt != stored:
+                raise ValueError("Rebuilt browser draft differs from the approved review")
+            now = utc_now()
+            db.execute("INSERT INTO submission_handoffs VALUES (?, ?, ?, 'WAITING_FOR_MANUAL_SUBMIT', NULL, ?, NULL)",
+                       (str(uuid4()), application_id, review_hash, now))
+            db.execute("UPDATE applications SET status='WAITING_FOR_MANUAL_SUBMIT', updated_at=? WHERE application_id=?",
+                       (now, application_id))
+            db.execute("UPDATE reviews SET state='HANDED_OFF' WHERE application_id=?", (application_id,))
+
+    def finish_manual_handoff(self, application_id: str, receipt: str | None) -> str:
+        if receipt is not None and (not receipt.startswith("synthetic-") or str(UUID(receipt.removeprefix("synthetic-"))) != receipt.removeprefix("synthetic-")):
+            raise ValueError("Invalid controlled fixture confirmation receipt")
+        status = "SUBMITTED_CONFIRMED" if receipt else "SUBMISSION_UNCERTAIN"
+        now = utc_now()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            result = db.execute("""UPDATE submission_handoffs SET status=?, receipt=?, finished_at=?
+                                  WHERE application_id=? AND status='WAITING_FOR_MANUAL_SUBMIT'""",
+                                (status, receipt, now, application_id))
+            if result.rowcount != 1:
+                raise ValueError("No active manual submit handoff exists")
+            db.execute("UPDATE applications SET status=?, updated_at=? WHERE application_id=? AND status='WAITING_FOR_MANUAL_SUBMIT'",
+                       (status, now, application_id))
+            db.execute("UPDATE reviews SET state=? WHERE application_id=? AND state='HANDED_OFF'", (status, application_id))
+        return status
+
     def fail(self, application_id: str, error_type: str) -> None:
         with self.connect() as db:
             db.execute("""UPDATE applications SET status='FAILED', updated_at=?, last_error=?
@@ -435,6 +505,9 @@ class ApplicationStore:
             review = db.execute("SELECT review_id, payload_hash, state, created_at FROM reviews WHERE application_id=?",
                                 (application_id,)).fetchone()
             application["review"] = dict(review) if review else None
+            handoff = db.execute("SELECT handoff_id, review_hash, status, receipt, started_at, finished_at FROM submission_handoffs WHERE application_id=?",
+                                 (application_id,)).fetchone()
+            application["submission"] = dict(handoff) if handoff else None
         return application
 
 

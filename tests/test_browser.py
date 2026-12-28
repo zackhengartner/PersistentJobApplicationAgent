@@ -7,12 +7,15 @@ from pathlib import Path
 from threading import Event, Thread
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
 from playwright.sync_api import sync_playwright
 
 from job_agent.browser import FixtureGateway, StaleObservationError, origin
 from job_agent.cli import main
 from job_agent.locking import application_lock
+from job_agent.manual_submit import manual_handoff
 from job_agent.mapping import Binding
 from job_agent.profile import ApplicantProfile
 from job_agent.storage import ApplicationStore
@@ -158,6 +161,35 @@ def test_retry_budget_and_unsafe_next_are_bounded(fixture_url, monkeypatch):
         with pytest.raises(ValueError, match="not a safe fixture navigation button"):
             build_workflow(gateway, profile).invoke({})
         assert gateway.current_step() == "personal"
+        browser.close()
+
+
+@pytest.mark.parametrize("kind, reason", [("login", "Manual login required"), ("captcha", "Manual CAPTCHA required"),
+                                          ("consent", "Manual consent required")])
+def test_handoff_pauses_before_controls_and_rechecks_after_manual_action(fixture_url, kind, reason):
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    url = fixture_url.replace("application.html", f"handoff.html?kind={kind}")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(url)
+        gateway = FixtureGateway(page, url, profile)
+        graph = build_workflow(gateway, profile, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "manual-fixture"}}
+        result = graph.invoke({}, config)
+        assert result["status"] == "WAITING_FOR_INPUT"
+        assert result["manual_handoff"] is True
+        assert result["missing"] == [reason]
+        assert result["bindings"] == []
+        assert page.locator("#first").input_value() == ""
+        assert page.locator("#password").input_value() == ""
+        assert not page.locator("#consent-check").is_checked()
+        if kind == "consent":
+            page.locator("#consent-check").check()  # Simulate the human on the owned fixture.
+        page.locator(f"#{kind} .manual-continue").click()
+        result = graph.invoke(Command(resume={"reobserve": True, "same_session": True}), config)
+        assert result["status"] == "READY_FOR_REVIEW"
+        assert page.locator("#first").input_value() == "Alex"
         browser.close()
 
 
@@ -324,3 +356,44 @@ def test_remembered_answer_review_and_revocation(fixture_url, tmp_path, monkeypa
     assert store.show(second)["status"] == "NEEDS_REVIEW"
     assert store.review(second)["state"] == "INVALIDATED"
     assert store.approved_answers(store.create(profile, url)) == ()
+
+
+@pytest.mark.parametrize("operator_action, expected", [("click", "SUBMITTED_CONFIRMED"),
+                                                      ("close", "SUBMISSION_UNCERTAIN"),
+                                                      ("edit", "SUBMISSION_UNCERTAIN")])
+def test_manual_submission_requires_hash_and_visible_fixture_confirmation(fixture_url, tmp_path, monkeypatch, capsys,
+                                                                          operator_action, expected):
+    database = tmp_path / "applications.sqlite3"
+    url = fixture_url.replace("application.html", "manual-submit.html")
+    store = ApplicationStore(database)
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    application_id = store.create(profile, url)
+    monkeypatch.setattr(sys, "argv", ["job-agent", "--database", str(database), "run", application_id, "--headless"])
+    main()
+    assert json.loads(capsys.readouterr().out)["status"] == "READY_FOR_REVIEW"
+    review_hash = store.review(application_id)["payload_hash"]
+    with pytest.raises(ValueError, match="hash does not match"):
+        manual_handoff(store, application_id, "0" * 64, headless=True, operator=lambda page: None)
+
+    def operator(page):
+        assert page.locator("#manual-submit").is_enabled()
+        if operator_action == "close":
+            page.close()
+            return
+        if operator_action == "edit":
+            page.locator("#first").evaluate("element => element.value = 'Changed after review'")
+        page.locator("#manual-submit").click()  # Simulated human click on the controlled fixture only.
+
+    if operator_action == "edit":
+        with pytest.raises(ValueError, match="Review mismatch"):
+            manual_handoff(store, application_id, review_hash, headless=True, operator=operator)
+    else:
+        assert manual_handoff(store, application_id, review_hash, headless=True, operator=operator) == expected
+    saved = store.show(application_id)
+    assert saved["status"] == expected
+    if expected == "SUBMITTED_CONFIRMED":
+        assert saved["submission"]["receipt"].startswith("synthetic-")
+    else:
+        assert saved["submission"]["receipt"] is None
+    with pytest.raises(ValueError, match="no valid ready review"):
+        manual_handoff(store, application_id, review_hash, headless=True, operator=lambda page: None)

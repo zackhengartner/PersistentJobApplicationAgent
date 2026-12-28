@@ -2,7 +2,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from playwright.sync_api import Page
+from playwright.sync_api import BrowserContext, Page, Route
 
 from job_agent.answers import ApprovedAnswer
 from job_agent.documents import load_document
@@ -14,6 +14,12 @@ class StaleObservationError(ValueError):
     """Current controls no longer match the observation used to plan an action."""
 
 
+class ManualHandoffRequired(ValueError):
+    def __init__(self, reasons: list[str]):
+        super().__init__("Manual browser intervention is required")
+        self.reasons = reasons
+
+
 def origin(url: str) -> tuple[str, str, int | None]:
     parsed = urlsplit(url)
     if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1"}:
@@ -21,6 +27,22 @@ def origin(url: str) -> tuple[str, str, int | None]:
     if parsed.username or parsed.password:
         raise ValueError("Credentials in URLs are prohibited")
     return parsed.scheme, parsed.hostname, parsed.port or 80
+
+
+def restrict_fixture_requests(context: BrowserContext, url: str) -> None:
+    approved_origin = origin(url)
+
+    def allow_fixture(route: Route) -> None:
+        try:
+            allowed = origin(route.request.url) == approved_origin and route.request.method == "GET"
+        except ValueError:
+            allowed = False
+        if allowed:
+            route.continue_()
+        else:
+            route.abort()
+
+    context.route("**/*", allow_fixture)
 
 
 class FixtureGateway:
@@ -67,6 +89,20 @@ class FixtureGateway:
     def is_multistep(self) -> bool:
         return bool(self.page.locator("[data-harness-step]").count())
 
+    def manual_blockers(self) -> list[str]:
+        self.check_origin()
+        reasons = []
+        for marker in self.page.locator("[data-harness-handoff]").all():
+            if marker.is_visible():
+                reason = marker.get_attribute("data-harness-handoff")
+                reasons.append({"login": "Manual login required", "captcha": "Manual CAPTCHA required",
+                                "consent": "Manual consent required"}.get(reason or "", "Manual browser intervention required"))
+        if any(control.is_visible() for control in self.page.locator("input[type=password]").all()):
+            reasons.append("Manual login required")
+        if any(frame.is_visible() for frame in self.page.locator("iframe[title*='captcha' i], iframe[src*='captcha' i]").all()):
+            reasons.append("Manual CAPTCHA required")
+        return list(dict.fromkeys(reasons))
+
     def begin_execution(self) -> None:
         if self.stage != "OBSERVE":
             raise ValueError("Execution requires an observed application")
@@ -108,6 +144,9 @@ class FixtureGateway:
         if self.stage != "EXECUTE":
             raise ValueError("Field writes are permitted only during execution")
         self.check_origin()
+        blockers = self.manual_blockers()
+        if blockers:
+            raise ManualHandoffRequired(blockers)
         fields = [field for field in self.observe() if field.label == binding.label and
                   field.field_id == binding.field_id and field.step_id == binding.step_id]
         if len(fields) != 1:
@@ -178,6 +217,9 @@ class FixtureGateway:
         if self.stage != "VALIDATED":
             raise ValueError("Navigation requires verified fields")
         self.check_origin()
+        blockers = self.manual_blockers()
+        if blockers:
+            raise ManualHandoffRequired(blockers)
         if not self.is_multistep():
             raise ValueError("Navigation is only allowed for a known multistep fixture")
         step = self.current_step()
@@ -206,6 +248,49 @@ class FixtureGateway:
             raise ValueError("Multistep form has not reached its review screen")
         self._verify(bindings)
         self.stage = "REVIEW"
+
+    def manual_submission_available(self) -> bool:
+        if self.stage != "REVIEW" or not self.at_review():
+            return False
+        controls = [button for button in self.page.locator("button[data-harness-manual-submit]").all()
+                    if button.is_visible()]
+        return len(controls) == 1 and controls[0].get_attribute("type") == "button" and controls[0].is_disabled()
+
+    def enable_manual_fixture_handoff(self) -> None:
+        self.check_origin()
+        if urlsplit(self.page.url).path != "/manual-submit.html" or not self.manual_submission_available():
+            raise ValueError("Manual handoff is available only on the controlled confirmation fixture")
+        self.page.evaluate("document.dispatchEvent(new Event('fixture:manual-review-approved'))")
+        if not self.page.locator("button[data-harness-manual-submit]").is_enabled():
+            raise ValueError("Manual fixture button did not become available")
+        self.stage = "MANUAL_SUBMIT"
+
+    def confirmation_signal(self) -> str | None:
+        self.check_origin()
+        if self.stage != "MANUAL_SUBMIT":
+            raise ValueError("Confirmation is available only after review")
+        confirmations = [element for element in self.page.locator("[data-harness-confirmation='submitted']").all()
+                         if element.is_visible()]
+        if len(confirmations) != 1:
+            return None
+        receipt = confirmations[0].get_attribute("data-harness-receipt")
+        if receipt and re.fullmatch(r"synthetic-[a-f0-9-]{36}", receipt):
+            return receipt
+        return None
+
+    def verify_review_snapshot(self, refs: list[dict]) -> None:
+        if self.stage not in {"REVIEW", "MANUAL_SUBMIT"}:
+            raise ValueError("Draft snapshot verification requires review")
+        fields = self.observe(include_completed=True)
+        bindings = []
+        for ref in refs:
+            matches = [field for field in fields if field.field_id == ref["field_id"] and field.label == ref["label"]
+                       and field.step_id == ref["step_id"]]
+            binding = self.map_binding(matches[0]) if len(matches) == 1 else None
+            if binding is None or binding.model_dump(exclude={"value"}) != ref:
+                raise ValueError("Review field reference changed during manual handoff")
+            bindings.append(binding)
+        self._verify(bindings)
 
     def _verify(self, bindings: list[Binding]) -> None:
         self.check_origin()

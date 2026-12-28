@@ -1,7 +1,10 @@
+import json
+import sys
 from pathlib import Path
 
 import pytest
 
+from job_agent.cli import main
 from job_agent.profile import ApplicantProfile
 from job_agent.review import build_review
 from job_agent.storage import ApplicationStore
@@ -109,3 +112,24 @@ def test_reusable_answers_are_explicit_url_and_revision_scoped(tmp_path):
     newer_id = storage.create(profile, url)
     assert storage.approved_answers(same_id) == ()
     assert storage.approved_answers(newer_id) == ()
+
+
+def test_abandoned_handoff_is_recorded_as_uncertain(tmp_path, monkeypatch, capsys):
+    storage = ApplicationStore(tmp_path / "applications.sqlite3")
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    url = "http://127.0.0.1/manual-submit.html"
+    application_id = storage.create(profile, url)
+    storage.begin(application_id)
+    artifact = build_review(profile, url, "Synthetic form", [
+        {"label": "First name", "fact_key": "personal.first_name", "kind": "text"}
+    ])
+    storage.finish(application_id, "READY_FOR_REVIEW", [], artifact)
+    review_hash = storage.review(application_id)["payload_hash"]
+    storage.start_manual_handoff(application_id, review_hash, artifact)
+    assert storage.show(application_id)["status"] == "WAITING_FOR_MANUAL_SUBMIT"
+    monkeypatch.setattr(sys, "argv", ["job-agent", "--database", str(storage.path), "recover", application_id])
+    main()
+    assert json.loads(capsys.readouterr().out)["status"] == "SUBMISSION_UNCERTAIN"
+    assert storage.show(application_id)["submission"]["receipt"] is None
+    with pytest.raises(ValueError, match="No active"):
+        storage.finish_manual_handoff(application_id, None)

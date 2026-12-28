@@ -95,6 +95,10 @@ uv run job-agent recover $application
 
 Recovery takes an OS-managed application lock, marks the abandoned run interrupted, and starts a fresh browser using the same thread and pinned profile. The action journal records verified bindings per run, and `show` lists the run history. A live worker holding the lock prevents another process from taking over the application.
 
+## Manual browser intervention
+
+Controlled fixtures are available at `handoff.html?kind=login`, `handoff.html?kind=captcha`, and `handoff.html?kind=consent`. For visible stored runs, the browser stays open at the manual gate. Complete the synthetic gate yourself, type `continue` in the CLI, and the workflow re-observes that live browser. Closing the browser preserves the waiting request; fresh resume rechecks the gate.
+
 ## Review and cancellation
 
 ```powershell
@@ -103,3 +107,14 @@ uv run job-agent cancel $application
 ```
 
 The review command displays the stored draft, including verified values, their sources, selected document hashes, profile revision and review hash. It contains applicant data, so inspect it locally. The ordinary `show` command displays review metadata and fact references. Importing a newer profile revision for the same applicant invalidates any review made from an older revision. Cancellation stops a created, paused, or review-ready application and closes pending requests.
+
+The owned manual-submission fixture is separate. Create and run it normally, then inspect its review hash in `show` before explicitly requesting handoff:
+
+```powershell
+$application = uv run job-agent create profiles/example.synthetic.json http://127.0.0.1:8765/manual-submit.html
+uv run job-agent run $application
+uv run job-agent review $application
+uv run job-agent handoff $application REVIEW_HASH
+```
+
+The CLI rebuilds and verifies the same draft, then enables the local fixture's manual button. It never clicks that button. After inspecting the draft, the operator may click it and return to the console to check the local confirmation. The status is `SUBMITTED_CONFIRMED` only when the fixture exposes its receipt and the draft still matches review. Missing confirmation, manual edits, or an abandoned submit handoff result in `SUBMISSION_UNCERTAIN`; the tool does not retry them. This demonstration is limited to the owned loopback fixture.

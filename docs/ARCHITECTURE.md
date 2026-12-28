@@ -36,6 +36,9 @@ The application database stores pinned profile revisions, domain state, action r
 | RUNNING | Active worker owns the OS lock; explicit recovery after worker loss |
 | WAITING_FOR_INPUT | Answer a supported request, resume with a fresh browser, or cancel |
 | READY_FOR_REVIEW | Inspect stored verified review or cancel |
+| WAITING_FOR_MANUAL_SUBMIT | Human manually operates the owned confirmation fixture; read-only outcome observation |
+| SUBMITTED_CONFIRMED | Inspect verified local fixture receipt |
+| SUBMISSION_UNCERTAIN | Inspect uncertain history; no automatic resubmission |
 | NEEDS_REVIEW | Inspect invalidated review or cancel; create a new application for a new profile revision |
 | CANCELLED | Inspect history |
 | FAILED | Inspect status and error type |
@@ -49,7 +52,7 @@ On recovery the abandoned execution is marked interrupted, the original URL is r
 - Multi-step navigation requires a unique explicit fixture next button, verified fields, a known hidden target step and a non-submit button type. The workflow re-observes after navigation and verifies the accumulated draft again at the separate review screen.
 - PDF file reads require an explicit approved root, a relative path contained by that root, a size/type check, and an approved content hash.
 - User-supplied answers are currently supported for a missing phone number. Other required unknown fields stay pending for manual handling. Reusable approval requires an explicit separate action, exact question and URL scope, and current profile revision. Approvals can expire or be revoked, which invalidates dependent ready reviews.
-- No browser operation for submission is available. The review command displays the immutable local payload and its hash.
+- No browser operation for automatic submission is available. The review command displays the immutable local payload and its hash. The explicit manual handoff rebuilds the owned synthetic confirmation fixture, verifies the stored hash, enables its human-operated test button and reads the result. Unknown outcomes are recorded without retrying.
 - Actual profile and review values are sensitive local data. The database and checkpoint files are stored under the local application data directory by default. At-rest encryption and OS-level permissions hardening are still planned.
 
 Next integration milestones extend this boundary through tested multi-step fixtures, manual handoffs, safe recovery budgets, and eventually model- and ATS-specific integrations.
