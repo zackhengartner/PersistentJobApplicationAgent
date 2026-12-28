@@ -17,14 +17,17 @@ def test_application_records_survive_reopening(tmp_path):
     assert restored == profile
     assert url.endswith("application.html")
     storage.record_action(application_id, "personal.first_name")
+    storage.record_action(application_id, "personal.first_name")
     storage.finish(application_id, "WAITING_FOR_INPUT", ["Phone number"])
 
     result = ApplicationStore(path).show(application_id)
     assert result["status"] == "WAITING_FOR_INPUT"
     assert result["profile_revision"] == profile.profile_revision
     assert result["actions"][0]["fact_key"] == "personal.first_name"
+    assert len(result["actions"]) == 1
     assert result["requests"][0]["question"] == "Phone number"
     assert result["requests"][0]["status"] == "PENDING"
+    assert result["runs"][0]["status"] == "WAITING_FOR_INPUT"
     with pytest.raises(ValueError, match="Cannot start"):
         storage.begin(application_id)
 

@@ -71,6 +71,24 @@ CREATE TABLE IF NOT EXISTS reviews (
 );
 """
 
+MIGRATION_4 = """
+CREATE TABLE IF NOT EXISTS application_runs (
+    run_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL REFERENCES applications(application_id),
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON application_runs(application_id) WHERE status='RUNNING';
+CREATE TABLE IF NOT EXISTS action_attempts (
+    action_id TEXT PRIMARY KEY REFERENCES action_journal(action_id),
+    run_id TEXT NOT NULL REFERENCES application_runs(run_id),
+    field_label TEXT NOT NULL,
+    fact_key TEXT NOT NULL,
+    UNIQUE(run_id, field_label, fact_key)
+);
+"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -88,6 +106,8 @@ class ApplicationStore:
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (2, ?)", (utc_now(),))
             db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_3 + "\nCOMMIT;")
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (3, ?)", (utc_now(),))
+            db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_4 + "\nCOMMIT;")
+            db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (4, ?)", (utc_now(),))
 
     def connect(self):
         return DatabaseConnection(self.path)
@@ -119,7 +139,9 @@ class ApplicationStore:
             )
         return application_id
 
-    def begin(self, application_id: str, resume: bool = False) -> tuple[ApplicantProfile, str]:
+    def begin(self, application_id: str, resume: bool = False, recover: bool = False) -> tuple[ApplicantProfile, str]:
+        if resume and recover:
+            raise ValueError("Choose either resume or recovery")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -129,7 +151,7 @@ class ApplicationStore:
             ).fetchone()
             if row is None:
                 raise ValueError("Unknown application ID")
-            expected = "WAITING_FOR_INPUT" if resume else "CREATED"
+            expected = "RUNNING" if recover else "WAITING_FOR_INPUT" if resume else "CREATED"
             if row["status"] != expected:
                 raise ValueError(f"Cannot start application in {row['status']} status")
             profile = ApplicantProfile.model_validate_json(row["profile_json"])
@@ -141,8 +163,13 @@ class ApplicationStore:
                 if answer["fact_key"] == "personal.phone" and profile.personal.phone is None:
                     data["personal"]["phone"] = answer["answer_value"]
             profile = ApplicantProfile.model_validate(data)
+            if recover:
+                db.execute("UPDATE application_runs SET status='INTERRUPTED', finished_at=? WHERE application_id=? AND status='RUNNING'",
+                           (utc_now(), application_id))
             db.execute("UPDATE applications SET status='RUNNING', updated_at=? WHERE application_id=?",
                        (utc_now(), application_id))
+            db.execute("INSERT INTO application_runs VALUES (?, ?, 'RUNNING', ?, NULL)",
+                       (str(uuid4()), application_id, utc_now()))
         return profile, row["application_url"]
 
     def answer(self, application_id: str, request_id: str, value: str) -> None:
@@ -180,10 +207,20 @@ class ApplicationStore:
             db.execute("INSERT INTO request_answers VALUES (?, 'personal.phone', ?, ?)", (request_id, phone, utc_now()))
             db.execute("UPDATE user_requests SET status='ANSWERED' WHERE request_id=?", (request_id,))
 
-    def record_action(self, application_id: str, fact_key: str) -> None:
+    def record_action(self, application_id: str, fact_key: str, field_label: str = "") -> None:
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run = db.execute("SELECT run_id FROM application_runs WHERE application_id=? AND status='RUNNING'", (application_id,)).fetchone()
+            if run is None:
+                raise ValueError("No active application run")
+            existing = db.execute("SELECT action_id FROM action_attempts WHERE run_id=? AND field_label=? AND fact_key=?",
+                                  (run["run_id"], field_label, fact_key)).fetchone()
+            if existing is not None:
+                return
+            action_id = str(uuid4())
             db.execute("INSERT INTO action_journal VALUES (?, ?, ?, 'VERIFIED', ?)",
-                       (str(uuid4()), application_id, fact_key, utc_now()))
+                       (action_id, application_id, fact_key, utc_now()))
+            db.execute("INSERT INTO action_attempts VALUES (?, ?, ?, ?)", (action_id, run["run_id"], field_label, fact_key))
 
     def finish(self, application_id: str, status: str, missing: list[str], review: dict | None = None) -> str:
         if status not in {"READY_FOR_REVIEW", "WAITING_FOR_INPUT"}:
@@ -220,6 +257,8 @@ class ApplicationStore:
             )
             if result.rowcount != 1:
                 raise ValueError("Application is not running")
+            db.execute("UPDATE application_runs SET status=?, finished_at=? WHERE application_id=? AND status='RUNNING'",
+                       (status, now, application_id))
             active = db.execute("SELECT request_id, question FROM user_requests WHERE application_id=? AND status IN ('PENDING', 'ANSWERED')",
                                 (application_id,)).fetchall()
             existing = {row["question"] for row in active}
@@ -261,6 +300,8 @@ class ApplicationStore:
             db.execute("""UPDATE applications SET status='FAILED', updated_at=?, last_error=?
                           WHERE application_id=? AND status='RUNNING'""",
                        (utc_now(), error_type, application_id))
+            db.execute("UPDATE application_runs SET status='FAILED', finished_at=? WHERE application_id=? AND status='RUNNING'",
+                       (utc_now(), application_id))
 
     def show(self, application_id: str) -> dict:
         with self.connect() as db:
@@ -270,7 +311,11 @@ class ApplicationStore:
                 raise ValueError("Unknown application ID")
             application = dict(result)
             application["actions"] = [dict(row) for row in db.execute(
-                "SELECT fact_key, status, created_at FROM action_journal WHERE application_id=? ORDER BY rowid",
+                """SELECT j.fact_key, j.status, j.created_at, a.run_id, a.field_label FROM action_journal j
+                   LEFT JOIN action_attempts a ON j.action_id=a.action_id WHERE j.application_id=? ORDER BY j.rowid""",
+                (application_id,))]
+            application["runs"] = [dict(row) for row in db.execute(
+                "SELECT run_id, status, started_at, finished_at FROM application_runs WHERE application_id=? ORDER BY rowid",
                 (application_id,))]
             application["requests"] = [dict(row) for row in db.execute(
                 "SELECT request_id, question, status FROM user_requests WHERE application_id=? ORDER BY rowid",

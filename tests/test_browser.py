@@ -4,7 +4,7 @@ import sys
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -14,6 +14,8 @@ from job_agent.browser import FixtureGateway, origin
 from job_agent.cli import main
 from job_agent.mapping import Binding
 from job_agent.profile import ApplicantProfile
+from job_agent.locking import application_lock
+from job_agent.storage import ApplicationStore
 from job_agent.workflow import build_workflow
 
 
@@ -142,3 +144,76 @@ def test_resume_after_process_restart(fixture_url, tmp_path):
     assert phone_field["value"] == phone
     assert phone_field["source"] == "application_answer"
     assert json.loads(command("show", other_id))["status"] == "CREATED"
+
+
+def test_recover_abandoned_run_with_existing_checkpoint(fixture_url, tmp_path, monkeypatch, capsys):
+    database = tmp_path / "applications.sqlite3"
+    url = fixture_url.replace("application.html", "missing.html")
+    store = ApplicationStore(database)
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    application_id = store.create(profile, url)
+    base = ["job-agent", "--database", str(database)]
+    monkeypatch.setattr(sys, "argv", base + ["run", application_id, "--headless"])
+    main()
+    assert json.loads(capsys.readouterr().out)["status"] == "WAITING_FOR_INPUT"
+    request = store.show(application_id)["requests"][0]
+    store.answer(application_id, request["request_id"], "+1 555 010 1234")
+
+    # An abruptly stopped execution can leave a running record and an older checkpoint.
+    store.begin(application_id, resume=True)
+    store.record_action(application_id, "personal.first_name", "First name")
+    with application_lock(database, application_id):
+        result = subprocess.run([sys.executable, "-m", "job_agent.cli", "--database", str(database),
+                                 "recover", application_id, "--headless"], text=True, capture_output=True, timeout=45)
+        assert result.returncode != 0
+        assert "Another worker" in result.stderr
+
+    monkeypatch.setattr(sys, "argv", base + ["recover", application_id, "--headless"])
+    main()
+    assert json.loads(capsys.readouterr().out)["status"] == "READY_FOR_REVIEW"
+    stored = store.show(application_id)
+    assert [run["status"] for run in stored["runs"]] == ["WAITING_FOR_INPUT", "INTERRUPTED", "READY_FOR_REVIEW"]
+    assert stored["thread_id"] == application_id
+    assert len({action["run_id"] for action in stored["actions"]}) == 3
+
+
+def test_recover_after_abrupt_worker_termination(tmp_path, monkeypatch, capsys):
+    request_started = Event()
+    release_response = Event()
+
+    class DelayedHandler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            request_started.set()
+            release_response.wait(30)
+            super().do_GET()
+
+    handler = partial(DelayedHandler, directory=str(Path("tests/fixtures").resolve()))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    database = tmp_path / "applications.sqlite3"
+    store = ApplicationStore(database)
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    url = f"http://127.0.0.1:{server.server_port}/application.html"
+    application_id = store.create(profile, url)
+    worker = subprocess.Popen([sys.executable, "-m", "job_agent.cli", "--database", str(database),
+                               "run", application_id, "--headless"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        assert request_started.wait(30), "Worker did not reach the fixture server"
+        assert store.show(application_id)["status"] == "RUNNING"
+        worker.kill()
+        worker.wait(timeout=15)
+        release_response.set()
+
+        monkeypatch.setattr(sys, "argv", ["job-agent", "--database", str(database), "recover", application_id, "--headless"])
+        main()
+        assert json.loads(capsys.readouterr().out)["status"] == "READY_FOR_REVIEW"
+        assert [run["status"] for run in store.show(application_id)["runs"]] == ["INTERRUPTED", "READY_FOR_REVIEW"]
+    finally:
+        release_response.set()
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(timeout=15)
+        server.shutdown()
+        server.server_close()
+        thread.join()

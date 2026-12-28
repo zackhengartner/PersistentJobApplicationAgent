@@ -4,7 +4,7 @@
 
 - [x] P0.01 Inspect workspace and initialize Git locally.
 - [x] P0.02 Configure and resolve Python dependencies, lock and verification.
-- [ ] P0.03 Configuration and local data isolation.
+- [ ] P0.03 Lint/type/test tools and consistent runtime conventions (pytest and synchronous Playwright/LangGraph already configured).
 - [x] P0.04 Typed canonical profile, field observations and bindings (initial schema).
 - [x] P0.05 Synthetic profile and harmless PDF resume fixture.
 - [x] P0.06 Profile validation and approved PDF document root resolution with hash verification.
@@ -30,7 +30,7 @@ Python 3.12.13 is available through uv. Git is available. GPU/RAM inspection was
 - After adding SQLite and stored CLI commands, `python -m pytest` returned **8 passed in 5.91s**. The additional tests cover database reopen, immutable profile revisions, and the complete CLI create/run/show sequence against the local browser fixture.
 - After the profile, document and gateway changes, `python -m pytest -x` returned **17 passed in 8.61s**. Browser tests verify approved upload, select mapping, absent document authorization, forged bindings and rejection of writes at review. Unit tests cover date precision, strict authorization answers, path traversal and hash mismatch.
 
-The first slice uses local forms with ordinary text controls, native selects, and PDF resume upload. SQLite records persist profile revisions, application status, verified fact references and pending user requests. Review remains a terminal status with the browser held open in visible mode. Full isolation and configuration hardening remain open in P0.03. Phase 1 extends the baseline with durable graph checkpoints and scoped human input.
+The first slice uses local forms with ordinary text controls, native selects, and PDF resume upload. SQLite records persist profile revisions, application status, verified fact references and pending user requests. Review remains a terminal status with the browser held open in visible mode. Phase 1 extends the baseline with durable graph checkpoints and scoped human input.
 
 ## Phase 1 — durable individual application
 
@@ -38,15 +38,17 @@ The first slice uses local forms with ordinary text controls, native selects, an
 - [x] P1.02 Initial human interrupt, typed application-scoped phone response, request IDs and duplicate-response checks.
 - [ ] P1.03 Scope/version-aware reusable approved answer memory (application-local answers implemented).
 - [x] P1.04 Initial immutable review artifact and hash, profile revision pinning/invalidation, cancel/status.
-- [ ] P1.05 Browser lifecycle and safe reconnection (fresh browser and re-observation on paused resume implemented).
-- [ ] P1.06 Action journal and idempotency checks.
+- [x] P1.05 Browser lifecycle, cross-process application lock, fresh browser re-observation on paused resume and explicit abandoned-run recovery (loopback fixtures).
+- [x] P1.06 Verified action journal with per-run binding deduplication and interrupted-run history.
 - [ ] P1.07 Bounded retries and recovery budgets.
 - [ ] P1.08 Multi-step fixture and conditional forms.
 - [ ] P1.09 Manual login/CAPTCHA/consent handoff.
 - [ ] P1.10 Manual submission handoff and read-only fixture confirmation.
-- [ ] P1.11 Restart and interruption tests (separate-process waiting/resume and isolation case implemented).
+- [ ] P1.11 Restart and interruption tests (separate-process waiting/resume, isolation, cancellation, abandoned-run recovery and abrupt worker termination implemented; uncertain-submit case pending).
 - [ ] P1.12 Architecture, transitions and test report updates.
 
 `uv add langgraph-checkpoint-sqlite --python 3.12` resolved version 3.2.0 and regenerated the lockfile. `python -m pytest -x` returned **18 passed in 41.66s**. The new integration test invokes the CLI in separate processes and verifies that the checkpoint omits raw binding values, the request belongs to its application, identical duplicate answers are safe, conflicting answers are rejected, and the resumed application reaches verified review with the same thread ID. Crash recovery from an active browser operation remains pending.
 
 After implementing hashed review artifacts and cancellation, `python -m pytest -x` returned **20 passed in 38.02s**. Tests verify review provenance for the supplied application-specific answer, review invalidation on a newer profile revision, and cancellation before response or resume. Stored review payloads are local and intentionally contain verified values for user inspection. Status output exposes only references and the review hash.
+
+After adding cross-process locking, explicit abandoned-run recovery and per-attempt journals, `python -m pytest -x` returned **22 passed in 54.28s**. The browser integration tests simulate an abandoned run with an existing paused checkpoint, confirm that a concurrent process cannot take the lock, and kill an actual browser worker process while the fixture request is pending. Recovery re-observes the fixture and reaches review with the same thread ID, while interrupted runs remain in the history.

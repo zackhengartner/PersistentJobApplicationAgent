@@ -18,7 +18,7 @@ class ApplicationState(TypedDict, total=False):
 
 
 def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
-                   record_action: Callable[[str], None] | None = None,
+                   record_action: Callable[[str, str], None] | None = None,
                    checkpointer=None):
     def observe(state: ApplicationState) -> ApplicationState:
         return {"fields": [field.model_dump() for field in gateway.observe()]}
@@ -58,7 +58,7 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
             binding = resolve(ref, gateway.observe())
             gateway.fill(binding)
             if record_action is not None:
-                record_action(binding.fact_key)
+                record_action(binding.fact_key, binding.label)
         return {}
 
     def validate(state: ApplicationState) -> ApplicationState:

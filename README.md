@@ -59,7 +59,15 @@ uv run job-agent resume $application
 uv run job-agent show $application
 ```
 
-The answer is approved for this application only and leaves the canonical profile revision intact. The resumed workflow reopens the original URL, observes the current form and reconciles a fresh draft. An unknown screening question still requires manual handling. A crash during active execution or review is not yet automatically recoverable.
+The answer is approved for this application only and leaves the canonical profile revision intact. The resumed workflow reopens the original URL, observes the current form and reconciles a fresh draft. An unknown screening question still requires manual handling.
+
+If the process exits unexpectedly while an application is `RUNNING`, explicitly recover it:
+
+```powershell
+uv run job-agent recover $application
+```
+
+Recovery takes an OS-managed application lock, marks the abandoned run interrupted, and starts a fresh browser using the same thread and pinned profile. The action journal records verified bindings per run, and `show` lists the run history. A live worker holding the lock prevents another process from taking over the application.
 
 ## Review and cancellation
 

@@ -13,6 +13,7 @@ from langgraph.types import Command
 
 from job_agent.adapters import AdapterRegistry
 from job_agent.browser import origin
+from job_agent.locking import application_lock
 from job_agent.profile import ApplicantProfile
 from job_agent.review import build_review
 from job_agent.storage import ApplicationStore
@@ -20,12 +21,13 @@ from job_agent.workflow import build_workflow
 
 
 def run_browser(profile: ApplicantProfile, url: str, headless: bool,
-                record_action: Callable[[str], None] | None = None,
+                record_action: Callable[[str, str], None] | None = None,
                 record_result: Callable[[str, list[str], dict | None], str] | None = None,
                 document_root: Path | None = None,
                 checkpoint_path: Path | None = None,
                 application_id: str | None = None,
-                resume: bool = False) -> dict:
+                resume: bool = False,
+                recover: bool = False) -> dict:
     approved_origin = origin(url)
 
     def allow_fixture(route):
@@ -48,7 +50,7 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
         gateway = AdapterRegistry().open(page, url, profile, document_root)
         graph = build_workflow(gateway, profile, record_action, checkpointer)
         config = {"configurable": {"thread_id": application_id}, "recursion_limit": 30} if checkpointer else {"recursion_limit": 30}
-        graph_input = {}
+        graph_input = {"fields": [], "bindings": [], "missing": [], "status": "RUNNING"} if recover else {}
         if resume and checkpointer:
             snapshot = graph.get_state(config)
             if snapshot.next == ("await_input",):
@@ -86,7 +88,8 @@ def main() -> None:
     demo.add_argument("--document-root", type=Path)
     run = commands.add_parser("run", help="Run an application by ID")
     resume = commands.add_parser("resume", help="Reopen a paused application and re-observe its form")
-    for command in (run, resume):
+    recover = commands.add_parser("recover", help="Recover an abandoned running application from a fresh browser")
+    for command in (run, resume, recover):
         command.add_argument("application_id")
         command.add_argument("--headless", action="store_true")
         command.add_argument("--document-root", type=Path)
@@ -102,7 +105,7 @@ def main() -> None:
     cancel.add_argument("application_id")
 
     arguments = sys.argv[1:]
-    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "resume", "answer", "show", "review", "cancel"}:
+    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "resume", "recover", "answer", "show", "review", "cancel"}:
         arguments.insert(0, "demo")
     args = parser.parse_args(arguments)
     if args.command == "demo":
@@ -110,6 +113,7 @@ def main() -> None:
                     document_root=args.document_root)
         return
 
+    args.database = args.database.resolve()
     store = ApplicationStore(args.database)
     if args.command == "create":
         origin(args.url)
@@ -127,18 +131,20 @@ def main() -> None:
         print("Answer recorded for this application.")
     else:
         is_resume = args.command == "resume"
-        profile, url = store.begin(args.application_id, resume=is_resume)
-        try:
-            run_browser(profile, url, args.headless,
-                        lambda fact: store.record_action(args.application_id, fact),
-                        lambda status, missing, review: store.finish(args.application_id, status, missing, review),
-                        document_root=args.document_root,
-                        checkpoint_path=args.database.with_suffix(".checkpoints.sqlite3"),
-                        application_id=args.application_id,
-                        resume=is_resume)
-        except BaseException as error:
-            store.fail(args.application_id, type(error).__name__)
-            raise
+        is_recovery = args.command == "recover"
+        with application_lock(args.database, args.application_id):
+            profile, url = store.begin(args.application_id, resume=is_resume, recover=is_recovery)
+            try:
+                run_browser(profile, url, args.headless,
+                            lambda fact, label: store.record_action(args.application_id, fact, label),
+                            lambda status, missing, review: store.finish(args.application_id, status, missing, review),
+                            document_root=args.document_root,
+                            checkpoint_path=args.database.with_suffix(".checkpoints.sqlite3"),
+                            application_id=args.application_id,
+                            resume=is_resume, recover=is_recovery)
+            except BaseException as error:
+                store.fail(args.application_id, type(error).__name__)
+                raise
 
 
 if __name__ == "__main__":
