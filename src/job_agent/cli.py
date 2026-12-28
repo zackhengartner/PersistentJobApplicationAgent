@@ -1,4 +1,6 @@
 import argparse
+from contextlib import nullcontext
+from getpass import getpass
 import json
 import os
 import sys
@@ -6,6 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
 
 from job_agent.adapters import AdapterRegistry
 from job_agent.browser import origin
@@ -17,7 +21,10 @@ from job_agent.workflow import build_workflow
 def run_browser(profile: ApplicantProfile, url: str, headless: bool,
                 record_action: Callable[[str], None] | None = None,
                 record_result: Callable[[str, list[str]], None] | None = None,
-                document_root: Path | None = None) -> dict:
+                document_root: Path | None = None,
+                checkpoint_path: Path | None = None,
+                application_id: str | None = None,
+                resume: bool = False) -> dict:
     approved_origin = origin(url)
 
     def allow_fixture(route):
@@ -30,16 +37,26 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
         else:
             route.abort()
 
-    with sync_playwright() as playwright:
+    checkpoint_context = SqliteSaver.from_conn_string(str(checkpoint_path)) if checkpoint_path else nullcontext(None)
+    with checkpoint_context as checkpointer, sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless)
         context = browser.new_context(service_workers="block")
         context.route("**/*", allow_fixture)
         page = context.new_page()
         page.goto(url)
         gateway = AdapterRegistry().open(page, url, profile, document_root)
-        result = build_workflow(gateway, profile, record_action).invoke({})
+        graph = build_workflow(gateway, profile, record_action, checkpointer)
+        config = {"configurable": {"thread_id": application_id}, "recursion_limit": 30} if checkpointer else {"recursion_limit": 30}
+        graph_input = {}
+        if resume and checkpointer:
+            snapshot = graph.get_state(config)
+            if snapshot.next == ("await_input",):
+                graph_input = Command(resume={"reobserve": True})
+            elif snapshot.values or snapshot.next:
+                raise ValueError("Checkpoint is not waiting at a supported human-input boundary")
+        result = graph.invoke(graph_input, config)
         summary = {"status": result["status"], "missing": result["missing"],
-                   "filled": [b.fact_key for b in result["bindings"]]}
+                   "filled": [b["fact_key"] for b in result["bindings"]]}
         if record_result is not None:
             record_result(result["status"], result["missing"])
         print(json.dumps(summary, indent=2))
@@ -66,14 +83,20 @@ def main() -> None:
     demo.add_argument("--headless", action="store_true")
     demo.add_argument("--document-root", type=Path)
     run = commands.add_parser("run", help="Run an application by ID")
-    run.add_argument("application_id")
-    run.add_argument("--headless", action="store_true")
-    run.add_argument("--document-root", type=Path)
+    resume = commands.add_parser("resume", help="Reopen a paused application and re-observe its form")
+    for command in (run, resume):
+        command.add_argument("application_id")
+        command.add_argument("--headless", action="store_true")
+        command.add_argument("--document-root", type=Path)
+    answer = commands.add_parser("answer", help="Answer a supported pending question for one application")
+    answer.add_argument("application_id")
+    answer.add_argument("request_id")
+    answer.add_argument("--value", help="For synthetic tests; omit to enter privately")
     show = commands.add_parser("show", help="Inspect stored application status")
     show.add_argument("application_id")
 
     arguments = sys.argv[1:]
-    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "show"}:
+    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "resume", "answer", "show"}:
         arguments.insert(0, "demo")
     args = parser.parse_args(arguments)
     if args.command == "demo":
@@ -87,13 +110,21 @@ def main() -> None:
         print(store.create(ApplicantProfile.load(args.profile), args.url))
     elif args.command == "show":
         print(json.dumps(store.show(args.application_id), indent=2))
+    elif args.command == "answer":
+        value = args.value if args.value is not None else getpass("Answer: ")
+        store.answer(args.application_id, args.request_id, value)
+        print("Answer recorded for this application.")
     else:
-        profile, url = store.begin(args.application_id)
+        is_resume = args.command == "resume"
+        profile, url = store.begin(args.application_id, resume=is_resume)
         try:
             run_browser(profile, url, args.headless,
                         lambda fact: store.record_action(args.application_id, fact),
                         lambda status, missing: store.finish(args.application_id, status, missing),
-                        document_root=args.document_root)
+                        document_root=args.document_root,
+                        checkpoint_path=args.database.with_suffix(".checkpoints.sqlite3"),
+                        application_id=args.application_id,
+                        resume=is_resume)
         except BaseException as error:
             store.fail(args.application_id, type(error).__name__)
             raise

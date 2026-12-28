@@ -19,7 +19,7 @@ uv run job-agent profiles/example.synthetic.json http://127.0.0.1:8765/applicati
 uv run pytest
 ```
 
-The draft is filled using exact verified labels. Unknown required fields cause `WAITING_FOR_INPUT`. The CLI prints fact references and stops at review. Durable resumption and real ATS adapters are planned.
+The draft is filled using exact verified labels. Unknown required fields cause `WAITING_FOR_INPUT`. The CLI prints fact references and stops at review. Real ATS adapters are planned.
 
 To exercise a select, URL input, and synthetic PDF upload, run:
 
@@ -39,4 +39,24 @@ uv run job-agent run $application
 uv run job-agent show $application
 ```
 
-Profiles, application status, verified action references and missing-input requests are stored in a local SQLite database under `%LOCALAPPDATA%/job-agent-harness/` (or the user's local share directory on other platforms). Override the location using `job-agent --database PATH` before the subcommand. Existing profile revisions are immutable. An application can be started once in this milestone, and resuming a paused or interrupted application will be added separately.
+Profiles, application status, verified action references and missing-input requests are stored in a local SQLite database under `%LOCALAPPDATA%/job-agent-harness/` (or the user's local share directory on other platforms). Override the location using `job-agent --database PATH` before the subcommand. Existing profile revisions are immutable. LangGraph checkpoints use a separate SQLite file alongside the application database, with the same application ID as the checkpoint thread.
+
+## Pause and resume
+
+The third synthetic fixture requires a phone number. Start it with the same local server:
+
+```powershell
+$application = uv run job-agent create profiles/example.synthetic.json http://127.0.0.1:8765/missing.html
+uv run job-agent run $application
+uv run job-agent show $application
+```
+
+Copy the pending phone request ID from `show`. Enter the answer when prompted, then resume:
+
+```powershell
+uv run job-agent answer $application REQUEST_ID
+uv run job-agent resume $application
+uv run job-agent show $application
+```
+
+The answer is approved for this application only and leaves the canonical profile revision intact. The resumed workflow reopens the original URL, observes the current form and reconciles a fresh draft. An unknown screening question still requires manual handling. A crash during active execution or review is not yet automatically recoverable.

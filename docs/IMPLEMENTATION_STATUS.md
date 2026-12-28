@@ -30,4 +30,21 @@ Python 3.12.13 is available through uv. Git is available. GPU/RAM inspection was
 - After adding SQLite and stored CLI commands, `python -m pytest` returned **8 passed in 5.91s**. The additional tests cover database reopen, immutable profile revisions, and the complete CLI create/run/show sequence against the local browser fixture.
 - After the profile, document and gateway changes, `python -m pytest -x` returned **17 passed in 8.61s**. Browser tests verify approved upload, select mapping, absent document authorization, forged bindings and rejection of writes at review. Unit tests cover date precision, strict authorization answers, path traversal and hash mismatch.
 
-The first slice uses local forms with ordinary text controls, native selects, and PDF resume upload. SQLite records persist profile revisions, application status, verified fact references and pending user requests. Broader control support, durable graph checkpoints, and resumable human input are still pending. Review is a terminal CLI status with the browser held open in visible mode. Full isolation and configuration hardening remain open in P0.03.
+The first slice uses local forms with ordinary text controls, native selects, and PDF resume upload. SQLite records persist profile revisions, application status, verified fact references and pending user requests. Review remains a terminal status with the browser held open in visible mode. Full isolation and configuration hardening remain open in P0.03. Phase 1 extends the baseline with durable graph checkpoints and scoped human input.
+
+## Phase 1 — durable individual application
+
+- [x] P1.01 SQLite LangGraph checkpointing with application/thread linkage.
+- [x] P1.02 Initial human interrupt, typed application-scoped phone response, request IDs and duplicate-response checks.
+- [ ] P1.03 Scope/version-aware reusable approved answer memory (application-local answers implemented).
+- [ ] P1.04 Review artifact and hash, profile revision pinning, cancel/status (revision pinning and status implemented).
+- [ ] P1.05 Browser lifecycle and safe reconnection (fresh browser and re-observation on paused resume implemented).
+- [ ] P1.06 Action journal and idempotency checks.
+- [ ] P1.07 Bounded retries and recovery budgets.
+- [ ] P1.08 Multi-step fixture and conditional forms.
+- [ ] P1.09 Manual login/CAPTCHA/consent handoff.
+- [ ] P1.10 Manual submission handoff and read-only fixture confirmation.
+- [ ] P1.11 Restart and interruption tests (separate-process waiting/resume and isolation case implemented).
+- [ ] P1.12 Architecture, transitions and test report updates.
+
+`uv add langgraph-checkpoint-sqlite --python 3.12` resolved version 3.2.0 and regenerated the lockfile. `python -m pytest -x` returned **18 passed in 41.66s**. The new integration test invokes the CLI in separate processes and verifies that the checkpoint omits raw binding values, the request belongs to its application, identical duplicate answers are safe, conflicting answers are rejected, and the resumed application reaches verified review with the same thread ID. Crash recovery from an active browser operation remains pending.

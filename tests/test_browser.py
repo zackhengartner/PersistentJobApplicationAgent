@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -6,6 +7,7 @@ from pathlib import Path
 from threading import Thread
 
 import pytest
+from langgraph.checkpoint.sqlite import SqliteSaver
 from playwright.sync_api import sync_playwright
 
 from job_agent.browser import FixtureGateway, origin
@@ -96,3 +98,42 @@ def test_cli_stores_browser_result(fixture_url, tmp_path, monkeypatch, capsys):
     assert [action["fact_key"] for action in stored["actions"]] == [
         "personal.first_name", "personal.last_name", "personal.email"
     ]
+
+
+def test_resume_after_process_restart(fixture_url, tmp_path):
+    database = tmp_path / "applications.sqlite3"
+    url = fixture_url.replace("application.html", "missing.html")
+    base = [sys.executable, "-m", "job_agent.cli", "--database", str(database)]
+
+    def command(*args):
+        result = subprocess.run(base + list(args), text=True, capture_output=True, check=True, timeout=45)
+        return result.stdout.strip()
+
+    application_id = command("create", "profiles/example.synthetic.json", url)
+    other_id = command("create", "profiles/example.synthetic.json", url)
+    initial = json.loads(command("run", application_id, "--headless"))
+    assert initial["status"] == "WAITING_FOR_INPUT"
+    stored = json.loads(command("show", application_id))
+    request_id = stored["requests"][0]["request_id"]
+    assert stored["thread_id"] == application_id
+    with SqliteSaver.from_conn_string(str(database.with_suffix(".checkpoints.sqlite3"))) as saver:
+        checkpoint = saver.get_tuple({"configurable": {"thread_id": application_id}})
+        assert checkpoint is not None
+        assert not any("value" in ref for ref in checkpoint.checkpoint["channel_values"]["bindings"])
+
+    phone = "+1 555 010 1234"
+    with pytest.raises(subprocess.CalledProcessError):
+        command("answer", other_id, request_id, "--value", phone)
+    command("answer", application_id, request_id, "--value", phone)
+    command("answer", application_id, request_id, "--value", phone)
+    with pytest.raises(subprocess.CalledProcessError):
+        command("answer", application_id, request_id, "--value", "+1 555 010 5678")
+
+    resumed = json.loads(command("resume", application_id, "--headless"))
+    assert resumed["status"] == "READY_FOR_REVIEW"
+    assert "personal.phone" in resumed["filled"]
+    saved = json.loads(command("show", application_id))
+    assert saved["requests"][0]["status"] == "RESOLVED"
+    assert saved["thread_id"] == application_id
+    assert phone not in json.dumps(saved)
+    assert json.loads(command("show", other_id))["status"] == "CREATED"

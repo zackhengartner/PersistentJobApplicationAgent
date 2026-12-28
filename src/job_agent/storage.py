@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from job_agent.profile import ApplicantProfile
+from job_agent.profile import ApplicantProfile, Personal
 
 
 MIGRATION = """
@@ -48,6 +48,15 @@ CREATE INDEX IF NOT EXISTS application_status ON applications(profile_id, status
 CREATE INDEX IF NOT EXISTS request_status ON user_requests(application_id, status);
 """
 
+MIGRATION_2 = """
+CREATE TABLE IF NOT EXISTS request_answers (
+    request_id TEXT PRIMARY KEY REFERENCES user_requests(request_id),
+    fact_key TEXT NOT NULL,
+    answer_value TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -61,6 +70,8 @@ class ApplicationStore:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION + "\nCOMMIT;")
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (1, ?)", (utc_now(),))
+            db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_2 + "\nCOMMIT;")
+            db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (2, ?)", (utc_now(),))
 
     def connect(self):
         return DatabaseConnection(self.path)
@@ -86,7 +97,7 @@ class ApplicationStore:
             )
         return application_id
 
-    def begin(self, application_id: str) -> tuple[ApplicantProfile, str]:
+    def begin(self, application_id: str, resume: bool = False) -> tuple[ApplicantProfile, str]:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -96,11 +107,54 @@ class ApplicationStore:
             ).fetchone()
             if row is None:
                 raise ValueError("Unknown application ID")
-            if row["status"] != "CREATED":
+            expected = "WAITING_FOR_INPUT" if resume else "CREATED"
+            if row["status"] != expected:
                 raise ValueError(f"Cannot start application in {row['status']} status")
+            profile = ApplicantProfile.model_validate_json(row["profile_json"])
+            answers = db.execute("""SELECT a.fact_key, a.answer_value FROM request_answers a
+                                    JOIN user_requests r ON a.request_id=r.request_id
+                                    WHERE r.application_id=?""", (application_id,)).fetchall()
+            data = profile.model_dump()
+            for answer in answers:
+                if answer["fact_key"] == "personal.phone" and profile.personal.phone is None:
+                    data["personal"]["phone"] = answer["answer_value"]
+            profile = ApplicantProfile.model_validate(data)
             db.execute("UPDATE applications SET status='RUNNING', updated_at=? WHERE application_id=?",
                        (utc_now(), application_id))
-        return ApplicantProfile.model_validate_json(row["profile_json"]), row["application_url"]
+        return profile, row["application_url"]
+
+    def answer(self, application_id: str, request_id: str, value: str) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT r.question, r.status, a.status AS application_status,
+                                       p.profile_json, x.answer_value
+                                FROM user_requests r JOIN applications a ON r.application_id=a.application_id
+                                JOIN profiles p ON a.profile_id=p.profile_id AND a.profile_revision=p.revision
+                                LEFT JOIN request_answers x ON x.request_id=r.request_id
+                                WHERE r.request_id=? AND r.application_id=?""", (request_id, application_id)).fetchone()
+            if row is None:
+                raise ValueError("Request does not belong to this application")
+            if row["question"].casefold() not in {"phone", "phone number"}:
+                raise ValueError("This question requires manual handling")
+            profile = ApplicantProfile.model_validate_json(row["profile_json"])
+            if profile.personal.phone is not None:
+                raise ValueError("This answer would override a pinned profile fact")
+            data = profile.personal.model_dump()
+            data["phone"] = value
+            phone = Personal.model_validate(data).phone
+            if row["answer_value"] is not None:
+                if row["answer_value"] == phone:
+                    return
+                raise ValueError("Request already has a different answer")
+            if row["status"] != "PENDING" or row["application_status"] != "WAITING_FOR_INPUT":
+                raise ValueError("Request is not awaiting input")
+            previous = db.execute("""SELECT x.answer_value FROM request_answers x
+                                      JOIN user_requests r ON x.request_id=r.request_id
+                                      WHERE r.application_id=? AND x.fact_key='personal.phone'""", (application_id,)).fetchone()
+            if previous is not None and previous["answer_value"] != phone:
+                raise ValueError("A different phone answer is already approved for this application")
+            db.execute("INSERT INTO request_answers VALUES (?, 'personal.phone', ?, ?)", (request_id, phone, utc_now()))
+            db.execute("UPDATE user_requests SET status='ANSWERED' WHERE request_id=?", (request_id,))
 
     def record_action(self, application_id: str, fact_key: str) -> None:
         with self.connect() as db:
@@ -120,8 +174,15 @@ class ApplicationStore:
             )
             if result.rowcount != 1:
                 raise ValueError("Application is not running")
+            active = db.execute("SELECT request_id, question FROM user_requests WHERE application_id=? AND status IN ('PENDING', 'ANSWERED')",
+                                (application_id,)).fetchall()
+            existing = {row["question"] for row in active}
+            for row in active:
+                if row["question"] not in missing:
+                    db.execute("UPDATE user_requests SET status='RESOLVED' WHERE request_id=?", (row["request_id"],))
             db.executemany("INSERT INTO user_requests VALUES (?, ?, ?, 'PENDING', ?)",
-                           [(str(uuid4()), application_id, question, now) for question in missing])
+                           [(str(uuid4()), application_id, question, now) for question in dict.fromkeys(missing)
+                            if question not in existing])
 
     def fail(self, application_id: str, error_type: str) -> None:
         with self.connect() as db:
