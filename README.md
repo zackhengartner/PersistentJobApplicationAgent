@@ -37,6 +37,14 @@ uv run job-agent demo profiles/example.synthetic.json http://127.0.0.1:8765/exte
 
 Document uploads require an explicit local root and an exact SHA-256 hash in the profile. The executor checks the PDF bytes before upload and verifies the selected file hash afterward. Multiple candidate resumes, absent approval, or missing hashes leave a required file field awaiting input.
 
+The multi-step fixture includes a conditional city field, repeated education records with distinct IDs, employment fields, and a separate final review screen:
+
+```powershell
+uv run job-agent demo profiles/example.synthetic.json http://127.0.0.1:8765/multistep.html
+```
+
+The workflow re-observes each step and newly revealed control. It advances only through explicit fixture navigation buttons after required fields are verified. Stale observations may be retried twice; the workflow also caps observation rounds and attempted field actions.
+
 ## Stored applications
 
 With the fixture server still running, create an application record and copy the printed ID:

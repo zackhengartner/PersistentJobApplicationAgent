@@ -9,6 +9,10 @@ class FieldObservation(BaseModel):
     required: bool
     has_value: bool = False
     options: list[str] = Field(default_factory=list)
+    field_id: str | None = None
+    step_id: str = "form"
+    record_kind: str | None = None
+    record_id: str | None = None
 
 
 class Binding(BaseModel):
@@ -16,6 +20,8 @@ class Binding(BaseModel):
     fact_key: str
     value: str
     kind: str = "text"
+    field_id: str | None = None
+    step_id: str = "form"
 
 
 FIELD_KEYS = {
@@ -36,6 +42,27 @@ FIELD_KEYS = {
     "portfolio": "links.portfolio",
 }
 
+RECORD_KEYS = {
+    "education": {"institution": "institution", "degree": "degree", "field of study": "field_of_study",
+                  "start date": "start_date", "end date": "end_date"},
+    "employment": {"employer": "employer", "title": "title", "location": "location", "description": "description",
+                   "start date": "start_date", "end date": "end_date"},
+}
+
+
+def resolve_fact(profile: ApplicantProfile, fact_key: str):
+    group, _, remainder = fact_key.partition(".")
+    if group in RECORD_KEYS:
+        record_id, _, attribute = remainder.rpartition(".")
+        if attribute not in RECORD_KEYS[group].values():
+            return None
+        records = [record for record in getattr(profile, group) if record.id == record_id]
+        return getattr(records[0], attribute) if len(records) == 1 else None
+    value = profile
+    for segment in fact_key.split("."):
+        value = getattr(value, segment)
+    return value
+
 
 def map_field(field: FieldObservation, profile: ApplicantProfile,
               allow_documents: bool = False) -> Binding | None:
@@ -44,18 +71,22 @@ def map_field(field: FieldObservation, profile: ApplicantProfile,
         resumes = [doc for doc in profile.documents if doc.kind == "resume"]
         if allow_documents and len(resumes) == 1 and resumes[0].sha256:
             doc = resumes[0]
-            return Binding(label=field.label, fact_key=f"documents.{doc.id}", value=doc.id, kind="file")
+            return Binding(label=field.label, fact_key=f"documents.{doc.id}", value=doc.id, kind="file",
+                           field_id=field.field_id, step_id=field.step_id)
         return None
     if field.kind not in {"text", "email", "tel", "url", "textarea", "select-one"}:
         return None
-    key = FIELD_KEYS.get(label)
+    if field.record_kind or field.record_id:
+        attribute = RECORD_KEYS.get(field.record_kind or "", {}).get(label)
+        key = f"{field.record_kind}.{field.record_id}.{attribute}" if attribute and field.record_id else None
+    else:
+        key = FIELD_KEYS.get(label)
     if key is None:
         return None
-    value = profile
-    for segment in key.split("."):
-        value = getattr(value, segment)
+    value = resolve_fact(profile, key)
     if not isinstance(value, str) or not value.strip():
         return None
     if field.kind == "select-one" and field.options.count(value) != 1:
         return None
-    return Binding(label=field.label, fact_key=key, value=value, kind=field.kind)
+    return Binding(label=field.label, fact_key=key, value=value, kind=field.kind,
+                   field_id=field.field_id, step_id=field.step_id)

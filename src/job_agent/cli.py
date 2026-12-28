@@ -46,10 +46,12 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
         context = browser.new_context(service_workers="block")
         context.route("**/*", allow_fixture)
         page = context.new_page()
+        page.set_default_timeout(5000)
+        page.set_default_navigation_timeout(15000)
         page.goto(url)
         gateway = AdapterRegistry().open(page, url, profile, document_root)
         graph = build_workflow(gateway, profile, record_action, checkpointer)
-        config = {"configurable": {"thread_id": application_id}, "recursion_limit": 30} if checkpointer else {"recursion_limit": 30}
+        config = {"configurable": {"thread_id": application_id}, "recursion_limit": 64} if checkpointer else {"recursion_limit": 64}
         graph_input: dict | Command = {"fields": [], "bindings": [], "missing": [], "status": "RUNNING"} if recover else {}
         if resume and checkpointer:
             snapshot = graph.get_state(config)

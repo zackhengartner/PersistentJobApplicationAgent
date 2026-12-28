@@ -4,8 +4,9 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from job_agent.browser import FixtureGateway
+from job_agent.browser import FixtureGateway, StaleObservationError
 from job_agent.mapping import Binding, FieldObservation, map_field
 from job_agent.profile import ApplicantProfile
 
@@ -13,36 +14,54 @@ from job_agent.profile import ApplicantProfile
 class ApplicationState(TypedDict, total=False):
     fields: list[dict]
     bindings: list[dict]
+    current_bindings: list[dict]
     missing: list[str]
     status: str
+    step_id: str
+    rounds: int
+    action_count: int
+    retries: int
 
 
 def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
                    record_action: Callable[[str, str], None] | None = None,
                    checkpointer=None):
+    def initialize(state: ApplicationState) -> ApplicationState:
+        return {"fields": [], "bindings": [], "current_bindings": [], "missing": [],
+                "status": "RUNNING", "rounds": 0, "action_count": 0, "retries": 0}
+
     def observe(state: ApplicationState) -> ApplicationState:
-        return {"fields": [field.model_dump() for field in gateway.observe()]}
+        rounds = state["rounds"] + 1
+        if rounds > 8:
+            raise ValueError("Application observation budget exceeded")
+        return {"fields": [field.model_dump() for field in gateway.observe()],
+                "step_id": gateway.current_step(), "rounds": rounds,
+                "status": "REVIEW_SCREEN" if gateway.at_review() else "RUNNING"}
 
     def reference(binding: Binding) -> dict:
         return binding.model_dump(exclude={"value"})
 
     def resolve(ref: dict, fields: list[FieldObservation]) -> Binding:
-        matches = [field for field in fields if field.label == ref["label"]]
+        matches = [field for field in fields if field.label == ref["label"] and
+                   field.field_id == ref["field_id"] and field.step_id == ref["step_id"]]
         if len(matches) != 1:
-            raise ValueError("Field reference is no longer unique")
+            raise StaleObservationError("Field reference is no longer unique")
         binding = map_field(matches[0], profile, gateway.document_root is not None)
         if binding is None or reference(binding) != ref:
-            raise ValueError("Field reference no longer resolves to an approved fact")
+            raise StaleObservationError("Field reference no longer resolves to an approved fact")
         return binding
+
+    def identity(field: FieldObservation) -> tuple[str, str]:
+        return field.step_id, field.field_id or field.label
 
     def plan(state: ApplicationState) -> ApplicationState:
         bindings = []
         missing = []
         fields = [FieldObservation.model_validate(field) for field in state["fields"]]
-        labels = Counter(field.label for field in fields)
+        labels = Counter(identity(field) for field in fields)
         for field in fields:
             binding = None
-            if field.label and labels[field.label] == 1:
+            if field.label and labels[identity(field)] == 1:
                 binding = map_field(field, profile, gateway.document_root is not None)
             if binding:
                 bindings.append(reference(binding))
@@ -50,29 +69,71 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
                 missing.append(field.label or "Unlabeled required field")
         if not state["fields"]:
             missing.append("No supported form controls observed")
-        return {"bindings": bindings, "missing": missing}
+        return {"current_bindings": bindings, "missing": missing}
 
     def execute(state: ApplicationState) -> ApplicationState:
         gateway.begin_execution()
-        for ref in state["bindings"]:
-            binding = resolve(ref, gateway.observe())
-            gateway.fill(binding)
-            if record_action is not None:
-                record_action(binding.fact_key, binding.label)
-        return {}
+        if state["action_count"] + len(state["current_bindings"]) > 80:
+            raise ValueError("Application action budget exceeded")
+        attempts = state["action_count"]
+        try:
+            for ref in state["current_bindings"]:
+                attempts += 1
+                binding = resolve(ref, gateway.observe())
+                gateway.fill(binding)
+                if record_action is not None:
+                    record_action(binding.fact_key, binding.label)
+        except (StaleObservationError, PlaywrightTimeoutError):
+            return retry(state, attempts)
+        return {"action_count": attempts, "status": "VALIDATE"}
+
+    def retry(state: ApplicationState, actions: int) -> ApplicationState:
+        retries = state["retries"] + 1
+        if retries > 2:
+            raise ValueError("Application stale-observation retry budget exceeded")
+        gateway.reobserve()
+        return {"status": "REOBSERVE", "retries": retries, "action_count": actions}
 
     def validate(state: ApplicationState) -> ApplicationState:
-        current_fields = gateway.observe()
-        bindings = [resolve(ref, current_fields) for ref in state["bindings"]]
+        try:
+            current_fields = gateway.observe()
+            bindings = [resolve(ref, current_fields) for ref in state["current_bindings"]]
+            gateway.validate_current(bindings)
+        except (StaleObservationError, PlaywrightTimeoutError):
+            return retry(state, state["action_count"])
+        verified = {(ref["step_id"], ref["field_id"] or ref["label"]) for ref in state["current_bindings"]}
+        completed = [ref for ref in state["bindings"] if ref["step_id"] != state["step_id"]]
+        completed.extend(state["current_bindings"])
+        counts = Counter(identity(field) for field in current_fields)
+        if any(identity(field) not in verified and counts[identity(field)] == 1 and
+               map_field(field, profile, gateway.document_root is not None) for field in current_fields):
+            gateway.reobserve()
+            return {"bindings": completed, "status": "REOBSERVE"}
+        missing = [field.label or "Unlabeled required field" for field in current_fields
+                   if field.required and identity(field) not in verified]
+        if not current_fields:
+            missing.append("No supported form controls observed")
+        if not missing and gateway.is_multistep() and not gateway.next_available():
+            missing.append("Review boundary is unavailable")
+        if missing:
+            status = "WAITING_FOR_INPUT"
+        elif gateway.next_available():
+            status = "ADVANCE"
+        else:
+            status = "FINALIZE"
+        return {"bindings": completed, "missing": list(dict.fromkeys(missing)), "status": status}
+
+    def advance(state: ApplicationState) -> ApplicationState:
+        gateway.advance()
+        return {"status": "RUNNING"}
+
+    def finalize(state: ApplicationState) -> ApplicationState:
+        fields = gateway.observe(include_completed=gateway.is_multistep())
+        bindings = [resolve(ref, fields) for ref in state["bindings"]]
+        if not bindings:
+            raise ValueError("Cannot review an application without verified fields")
         gateway.review(bindings)
-        verified_labels = {ref["label"] for ref in state["bindings"]}
-        missing = list(state["missing"])
-        for field in gateway.observe():
-            if field.required and field.label not in verified_labels:
-                question = field.label or "Unlabeled required field"
-                if question not in missing:
-                    missing.append(question)
-        return {"missing": missing, "status": "WAITING_FOR_INPUT" if missing else "READY_FOR_REVIEW"}
+        return {"status": "READY_FOR_REVIEW", "missing": []}
 
     def await_input(state: ApplicationState) -> ApplicationState:
         response = interrupt({"status": state["status"], "missing": state["missing"]})
@@ -81,19 +142,26 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
         return {"status": "RUNNING"}
 
     graph = StateGraph(ApplicationState)
+    graph.add_node("initialize", initialize)
     graph.add_node("observe", observe)
     graph.add_node("plan", plan)
     graph.add_node("execute", execute)
     graph.add_node("validate", validate)
-    graph.add_edge(START, "observe")
-    graph.add_edge("observe", "plan")
+    graph.add_node("advance", advance)
+    graph.add_node("finalize", finalize)
+    graph.add_edge(START, "initialize")
+    graph.add_edge("initialize", "observe")
+    graph.add_conditional_edges("observe", lambda state: state["status"],
+                                {"REVIEW_SCREEN": "finalize", "RUNNING": "plan"})
     graph.add_edge("plan", "execute")
-    graph.add_edge("execute", "validate")
-    if checkpointer is None:
-        graph.add_edge("validate", END)
-    else:
+    graph.add_conditional_edges("execute", lambda state: state["status"],
+                                {"REOBSERVE": "observe", "VALIDATE": "validate"})
+    graph.add_edge("advance", "observe")
+    graph.add_edge("finalize", END)
+    if checkpointer is not None:
         graph.add_node("await_input", await_input)
-        graph.add_conditional_edges("validate", lambda state: state["status"],
-                                    {"WAITING_FOR_INPUT": "await_input", "READY_FOR_REVIEW": END})
-        graph.add_edge("await_input", "observe")
+        graph.add_edge("await_input", "initialize")
+    graph.add_conditional_edges("validate", lambda state: state["status"],
+                                {"WAITING_FOR_INPUT": "await_input" if checkpointer else END,
+                                 "REOBSERVE": "observe", "ADVANCE": "advance", "FINALIZE": "finalize"})
     return graph.compile(checkpointer=checkpointer)

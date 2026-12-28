@@ -40,8 +40,8 @@ The first slice uses local forms with ordinary text controls, native selects, an
 - [x] P1.04 Initial immutable review artifact and hash, profile revision pinning/invalidation, cancel/status.
 - [x] P1.05 Browser lifecycle, cross-process application lock, fresh browser re-observation on paused resume and explicit abandoned-run recovery (loopback fixtures).
 - [x] P1.06 Verified action journal with per-run binding deduplication and interrupted-run history.
-- [ ] P1.07 Bounded retries and recovery budgets.
-- [ ] P1.08 Multi-step fixture and conditional forms.
+- [x] P1.07 Bounded stale-observation retries, browser timeouts, observation/action and graph recursion budgets.
+- [x] P1.08 Multi-step fixture, conditional city field, repeated education and employment records, separate review screen.
 - [ ] P1.09 Manual login/CAPTCHA/consent handoff.
 - [ ] P1.10 Manual submission handoff and read-only fixture confirmation.
 - [ ] P1.11 Restart and interruption tests (separate-process waiting/resume, isolation, cancellation, abandoned-run recovery and abrupt worker termination implemented; uncertain-submit case pending).
@@ -54,3 +54,5 @@ After implementing hashed review artifacts and cancellation, `python -m pytest -
 After adding cross-process locking, explicit abandoned-run recovery and per-attempt journals, `python -m pytest -x` returned **22 passed in 54.28s**. The browser integration tests simulate an abandoned run with an existing paused checkpoint, confirm that a concurrent process cannot take the lock, and kill an actual browser worker process while the fixture request is pending. Recovery re-observes the fixture and reaches review with the same thread ID, while interrupted runs remain in the history.
 
 Development tooling: Ruff 0.17.8 and mypy 2.5.0 are locked development dependencies. `ruff check src tests` returned all checks passed; `mypy src/job_agent` returned no issues in 11 source files; `python -m pytest -x` returned **22 passed in 50.57s**. A clean `uv sync --locked --python 3.12` also succeeded. The architecture document describes the current workflow, persistence boundaries, lifecycle and security scope.
+
+Multi-step and bounded recovery: `ruff check src tests` and `mypy src/job_agent` passed. `python -m pytest -x` returned **26 passed in 71.98s**. New browser tests exercise conditional controls, repeated records with duplicate labels and stable IDs, a separate review screen, a missing required second-step question, stale field ID re-observation, existing-value conflict preservation, retry exhaustion and rejection of a submit-type navigation button.

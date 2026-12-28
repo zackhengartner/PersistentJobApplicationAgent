@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Synthetic multi-step application</title></head>
+<body>
+  <h1>Example Software — Multi-step application</h1>
+  <form>
+    <section data-harness-step="personal">
+      <h2>Contact details</h2>
+      <p><label for="first">First name</label> <input id="first" required></p>
+      <p><label for="last">Last name</label> <input id="last" required></p>
+      <p><label for="email">Email address</label> <input id="email" type="email" required></p>
+      <p><label for="region">Region</label> <select id="region" required>
+        <option value="">Select a region</option><option value="OH">Ohio</option><option value="MI">Michigan</option>
+      </select></p>
+      <p id="city-group" hidden><label for="city">City</label> <input id="city" required></p>
+      <button type="button" data-harness-next="experience">Continue to experience</button>
+    </section>
+    <section data-harness-step="experience" hidden>
+      <h2>Education and employment</h2>
+      <fieldset data-record-kind="education" data-record-id="edu_1">
+        <legend>Education 1</legend>
+        <p><label for="edu1-school">Institution</label> <input id="edu1-school" required></p>
+        <p><label for="edu1-degree">Degree</label> <input id="edu1-degree" required></p>
+      </fieldset>
+      <fieldset data-record-kind="education" data-record-id="edu_2">
+        <legend>Education 2</legend>
+        <p><label for="edu2-school">Institution</label> <input id="edu2-school" required></p>
+        <p><label for="edu2-degree">Degree</label> <input id="edu2-degree" required></p>
+      </fieldset>
+      <fieldset data-record-kind="employment" data-record-id="exp_1">
+        <legend>Employment 1</legend>
+        <p><label for="employer">Employer</label> <input id="employer" required></p>
+        <p><label for="title">Title</label> <input id="title" required></p>
+      </fieldset>
+      <p id="unknown-group" hidden><label for="unknown">Additional required question</label> <input id="unknown" required></p>
+      <button type="button" data-harness-next="review">Continue to review</button>
+    </section>
+    <section data-harness-step="review" data-harness-review hidden>
+      <h2>Review application</h2>
+      <p id="review-summary"></p>
+      <button type="button" disabled>Submit (disabled synthetic fixture)</button>
+    </section>
+  </form>
+  <script>
+    const steps = [...document.querySelectorAll('[data-harness-step]')];
+    document.querySelector('#region').addEventListener('change', event => {
+      document.querySelector('#city-group').hidden = event.target.value !== 'OH';
+    });
+    document.querySelectorAll('button[data-harness-next]').forEach(button => {
+      button.addEventListener('click', () => {
+        const next = button.dataset.harnessNext;
+        steps.forEach(step => step.hidden = step.dataset.harnessStep !== next);
+        if (next === 'review') {
+          const name = document.querySelector('#first').value + ' ' + document.querySelector('#last').value;
+          document.querySelector('#review-summary').textContent = `Draft for ${name}`;
+        }
+      });
+    });
+  </script>
+</body>
+</html>

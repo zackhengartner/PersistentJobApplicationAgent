@@ -15,6 +15,9 @@ flowchart TD
     Gateway --> Browser[Isolated Playwright Chromium]
     Gateway --> Verify[Read back values and verify documents]
     Verify --> Decision{Missing required fields?}
+    Verify -->|Stale observation, within retry budget| Observe
+    Verify -->|New conditional fields| Observe
+    Decision -->|No, next form step| Observe
     Decision -->|Yes| Interrupt[Durable user interrupt]
     Interrupt -->|Scoped answer and resume| Observe
     Decision -->|No| Review[Hashed review artifact]
@@ -43,6 +46,7 @@ On recovery the abandoned execution is marked interrupted, the original URL is r
 
 - The only adapter implemented is for controlled HTTP loopback fixtures. The CLI allows same-origin GET requests and blocks other routed requests.
 - The gateway permits writes in the execution stage only and verifies the proposed field binding against the current observation and profile.
+- Multi-step navigation requires a unique explicit fixture next button, verified fields, a known hidden target step and a non-submit button type. The workflow re-observes after navigation and verifies the accumulated draft again at the separate review screen.
 - PDF file reads require an explicit approved root, a relative path contained by that root, a size/type check, and an approved content hash.
 - User-supplied answers are currently supported for a missing phone number. Other required unknown fields stay pending for manual handling.
 - No browser operation for submission is available. The review command displays the immutable local payload and its hash.

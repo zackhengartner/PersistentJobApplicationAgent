@@ -1,6 +1,7 @@
 import hashlib
 import json
 
+from job_agent.mapping import resolve_fact
 from job_agent.profile import ApplicantProfile
 
 
@@ -13,10 +14,9 @@ def build_review(profile: ApplicantProfile, url: str, page_title: str, bindings:
             document = next(doc for doc in profile.documents if f"documents.{doc.id}" == fact_key)
             value = {"document_id": document.id, "label": document.label, "sha256": document.sha256}
         else:
-            value = profile
-            for segment in fact_key.split("."):
-                value = getattr(value, segment)
-        fields.append({"label": binding["label"], "fact_key": fact_key, "value": value})
+            value = resolve_fact(profile, fact_key)
+        fields.append({"label": binding["label"], "fact_key": fact_key, "value": value,
+                       "step_id": binding.get("step_id", "form")})
     return {"profile_id": profile.profile_id, "profile_revision": profile.profile_revision,
             "application_url": url, "page_title": page_title, "fields": fields}
 

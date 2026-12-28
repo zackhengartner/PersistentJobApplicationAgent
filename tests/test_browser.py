@@ -10,7 +10,7 @@ import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
 from playwright.sync_api import sync_playwright
 
-from job_agent.browser import FixtureGateway, origin
+from job_agent.browser import FixtureGateway, StaleObservationError, origin
 from job_agent.cli import main
 from job_agent.locking import application_lock
 from job_agent.mapping import Binding
@@ -79,6 +79,85 @@ def test_extended_fixture_upload_and_select(fixture_url, approve_root):
         assert page.locator("#submit").is_disabled()
         with pytest.raises(ValueError, match="only during execution"):
             gateway.fill(Binding(label="First name", fact_key="personal.first_name", value="Invented"))
+        browser.close()
+
+
+@pytest.mark.parametrize("extra_required", [False, True])
+def test_multistep_conditional_and_repeated_records(fixture_url, extra_required):
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    url = fixture_url.replace("application.html", "multistep.html")
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(url)
+        if extra_required:
+            page.locator("#unknown-group").evaluate("element => element.hidden = false")
+        gateway = FixtureGateway(page, url, profile)
+        result = build_workflow(gateway, profile).invoke({})
+        assert result["status"] == ("WAITING_FOR_INPUT" if extra_required else "READY_FOR_REVIEW")
+        assert page.locator("#city").input_value() == "Toledo"
+        assert page.locator("#edu1-school").input_value() == "Example University"
+        assert page.locator("#edu2-school").input_value() == "Example Community College"
+        assert page.locator("#employer").input_value() == "Example Software Company"
+        facts = [binding["fact_key"] for binding in result["bindings"]]
+        assert "education.edu_1.institution" in facts
+        assert "education.edu_2.institution" in facts
+        assert gateway.at_review() is not extra_required
+        if extra_required:
+            assert result["missing"] == ["Additional required question"]
+        else:
+            assert page.locator("#review-summary").inner_text() == "Draft for Alex Example"
+        browser.close()
+
+
+def test_stale_control_is_reobserved_without_overwriting_prefill(fixture_url):
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(fixture_url)
+        page.locator("#first").evaluate("""element => element.addEventListener('input', () => {
+            document.querySelector('label[for=last]').htmlFor = 'last-new';
+            document.querySelector('#last').id = 'last-new';
+        }, {once: true})""")
+        gateway = FixtureGateway(page, fixture_url, profile)
+        result = build_workflow(gateway, profile).invoke({})
+        assert result["status"] == "READY_FOR_REVIEW"
+        assert result["retries"] == 1
+        assert page.locator("#last-new").input_value() == "Example"
+        page.goto(fixture_url)
+        page.locator("#last").fill("Existing different value")
+        with pytest.raises(ValueError, match="conflicts with profile"):
+            build_workflow(FixtureGateway(page, fixture_url, profile), profile).invoke({})
+        assert page.locator("#last").input_value() == "Existing different value"
+        browser.close()
+
+
+def test_retry_budget_and_unsafe_next_are_bounded(fixture_url, monkeypatch):
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(fixture_url)
+        gateway = FixtureGateway(page, fixture_url, profile)
+        attempts = []
+
+        def stale(binding):
+            attempts.append(binding.label)
+            raise StaleObservationError("fixture changed")
+
+        monkeypatch.setattr(gateway, "fill", stale)
+        with pytest.raises(ValueError, match="retry budget exceeded"):
+            build_workflow(gateway, profile).invoke({})
+        assert len(attempts) == 3
+
+        url = fixture_url.replace("application.html", "multistep.html")
+        page.goto(url)
+        page.locator("button[data-harness-next=experience]").evaluate("element => element.type = 'submit'")
+        gateway = FixtureGateway(page, url, profile)
+        with pytest.raises(ValueError, match="not a safe fixture navigation button"):
+            build_workflow(gateway, profile).invoke({})
+        assert gateway.current_step() == "personal"
         browser.close()
 
 
