@@ -60,3 +60,12 @@ uv run job-agent show $application
 ```
 
 The answer is approved for this application only and leaves the canonical profile revision intact. The resumed workflow reopens the original URL, observes the current form and reconciles a fresh draft. An unknown screening question still requires manual handling. A crash during active execution or review is not yet automatically recoverable.
+
+## Review and cancellation
+
+```powershell
+uv run job-agent review $application
+uv run job-agent cancel $application
+```
+
+The review command displays the stored draft, including verified values, their sources, selected document hashes, profile revision and review hash. It contains applicant data, so inspect it locally. The ordinary `show` command displays review metadata and fact references. Importing a newer profile revision for the same applicant invalidates any review made from an older revision. Cancellation stops a created, paused, or review-ready application and closes pending requests.

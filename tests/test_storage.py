@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from job_agent.profile import ApplicantProfile
+from job_agent.review import build_review
 from job_agent.storage import ApplicationStore
 
 
@@ -35,3 +36,46 @@ def test_profile_revision_cannot_be_silently_rewritten(tmp_path):
     profile.personal.first_name = "Different"
     with pytest.raises(ValueError, match="different facts"):
         storage.create(profile, "http://127.0.0.1/application.html")
+
+
+def test_review_is_hashed_and_new_profile_revision_invalidates_it(tmp_path):
+    storage = ApplicationStore(tmp_path / "applications.sqlite3")
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    url = "http://127.0.0.1/application.html"
+    application_id = storage.create(profile, url)
+    storage.begin(application_id)
+    artifact = build_review(profile, url, "Synthetic form", [
+        {"label": "First name", "fact_key": "personal.first_name", "kind": "text"}
+    ])
+    assert storage.finish(application_id, "READY_FOR_REVIEW", [], artifact) == "READY_FOR_REVIEW"
+    review = storage.review(application_id)
+    assert review["state"] == "READY"
+    assert review["payload"]["fields"][0]["value"] == "Alex"
+    assert len(review["payload_hash"]) == 64
+    assert storage.show(application_id)["review"]["payload_hash"] == review["payload_hash"]
+
+    profile.profile_revision += 1
+    profile.personal.first_name = "Different"
+    storage.create(profile, url)
+    assert storage.show(application_id)["status"] == "NEEDS_REVIEW"
+    invalidated = storage.review(application_id)
+    assert invalidated["state"] == "INVALIDATED"
+    assert invalidated["payload_hash"] == review["payload_hash"]
+    assert invalidated["payload"]["fields"][0]["value"] == "Alex"
+
+
+def test_cancelled_request_cannot_be_answered_or_resumed(tmp_path):
+    storage = ApplicationStore(tmp_path / "applications.sqlite3")
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    application_id = storage.create(profile, "http://127.0.0.1/application.html")
+    storage.begin(application_id)
+    storage.finish(application_id, "WAITING_FOR_INPUT", ["Phone number"])
+    request_id = storage.show(application_id)["requests"][0]["request_id"]
+    storage.cancel(application_id)
+    result = storage.show(application_id)
+    assert result["status"] == "CANCELLED"
+    assert result["requests"][0]["status"] == "CANCELLED"
+    with pytest.raises(ValueError, match="cancelled"):
+        storage.answer(application_id, request_id, "+1 555 010 1234")
+    with pytest.raises(ValueError, match="Cannot start"):
+        storage.begin(application_id, resume=True)

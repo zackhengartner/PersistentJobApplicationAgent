@@ -14,13 +14,14 @@ from langgraph.types import Command
 from job_agent.adapters import AdapterRegistry
 from job_agent.browser import origin
 from job_agent.profile import ApplicantProfile
+from job_agent.review import build_review
 from job_agent.storage import ApplicationStore
 from job_agent.workflow import build_workflow
 
 
 def run_browser(profile: ApplicantProfile, url: str, headless: bool,
                 record_action: Callable[[str], None] | None = None,
-                record_result: Callable[[str, list[str]], None] | None = None,
+                record_result: Callable[[str, list[str], dict | None], str] | None = None,
                 document_root: Path | None = None,
                 checkpoint_path: Path | None = None,
                 application_id: str | None = None,
@@ -58,7 +59,8 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
         summary = {"status": result["status"], "missing": result["missing"],
                    "filled": [b["fact_key"] for b in result["bindings"]]}
         if record_result is not None:
-            record_result(result["status"], result["missing"])
+            review = build_review(profile, url, page.title(), result["bindings"]) if result["status"] == "READY_FOR_REVIEW" else None
+            summary["status"] = record_result(result["status"], result["missing"], review)
         print(json.dumps(summary, indent=2))
         if not headless:
             input("Inspect the draft in the browser. Press Enter to close it. ")
@@ -94,9 +96,13 @@ def main() -> None:
     answer.add_argument("--value", help="For synthetic tests; omit to enter privately")
     show = commands.add_parser("show", help="Inspect stored application status")
     show.add_argument("application_id")
+    review = commands.add_parser("review", help="Display an application review and its verified factual values")
+    review.add_argument("application_id")
+    cancel = commands.add_parser("cancel", help="Cancel a paused or prepared application")
+    cancel.add_argument("application_id")
 
     arguments = sys.argv[1:]
-    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "resume", "answer", "show"}:
+    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "resume", "answer", "show", "review", "cancel"}:
         arguments.insert(0, "demo")
     args = parser.parse_args(arguments)
     if args.command == "demo":
@@ -110,6 +116,11 @@ def main() -> None:
         print(store.create(ApplicantProfile.load(args.profile), args.url))
     elif args.command == "show":
         print(json.dumps(store.show(args.application_id), indent=2))
+    elif args.command == "review":
+        print(json.dumps(store.review(args.application_id), indent=2))
+    elif args.command == "cancel":
+        store.cancel(args.application_id)
+        print("Application cancelled.")
     elif args.command == "answer":
         value = args.value if args.value is not None else getpass("Answer: ")
         store.answer(args.application_id, args.request_id, value)
@@ -120,7 +131,7 @@ def main() -> None:
         try:
             run_browser(profile, url, args.headless,
                         lambda fact: store.record_action(args.application_id, fact),
-                        lambda status, missing: store.finish(args.application_id, status, missing),
+                        lambda status, missing, review: store.finish(args.application_id, status, missing, review),
                         document_root=args.document_root,
                         checkpoint_path=args.database.with_suffix(".checkpoints.sqlite3"),
                         application_id=args.application_id,

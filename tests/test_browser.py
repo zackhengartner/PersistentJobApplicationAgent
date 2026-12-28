@@ -136,4 +136,9 @@ def test_resume_after_process_restart(fixture_url, tmp_path):
     assert saved["requests"][0]["status"] == "RESOLVED"
     assert saved["thread_id"] == application_id
     assert phone not in json.dumps(saved)
+    review = json.loads(command("review", application_id))
+    assert review["state"] == "READY"
+    phone_field = next(field for field in review["payload"]["fields"] if field["fact_key"] == "personal.phone")
+    assert phone_field["value"] == phone
+    assert phone_field["source"] == "application_answer"
     assert json.loads(command("show", other_id))["status"] == "CREATED"

@@ -37,7 +37,7 @@ The first slice uses local forms with ordinary text controls, native selects, an
 - [x] P1.01 SQLite LangGraph checkpointing with application/thread linkage.
 - [x] P1.02 Initial human interrupt, typed application-scoped phone response, request IDs and duplicate-response checks.
 - [ ] P1.03 Scope/version-aware reusable approved answer memory (application-local answers implemented).
-- [ ] P1.04 Review artifact and hash, profile revision pinning, cancel/status (revision pinning and status implemented).
+- [x] P1.04 Initial immutable review artifact and hash, profile revision pinning/invalidation, cancel/status.
 - [ ] P1.05 Browser lifecycle and safe reconnection (fresh browser and re-observation on paused resume implemented).
 - [ ] P1.06 Action journal and idempotency checks.
 - [ ] P1.07 Bounded retries and recovery budgets.
@@ -48,3 +48,5 @@ The first slice uses local forms with ordinary text controls, native selects, an
 - [ ] P1.12 Architecture, transitions and test report updates.
 
 `uv add langgraph-checkpoint-sqlite --python 3.12` resolved version 3.2.0 and regenerated the lockfile. `python -m pytest -x` returned **18 passed in 41.66s**. The new integration test invokes the CLI in separate processes and verifies that the checkpoint omits raw binding values, the request belongs to its application, identical duplicate answers are safe, conflicting answers are rejected, and the resumed application reaches verified review with the same thread ID. Crash recovery from an active browser operation remains pending.
+
+After implementing hashed review artifacts and cancellation, `python -m pytest -x` returned **20 passed in 38.02s**. Tests verify review provenance for the supplied application-specific answer, review invalidation on a newer profile revision, and cancellation before response or resume. Stored review payloads are local and intentionally contain verified values for user inspection. Status output exposes only references and the review hash.

@@ -1,9 +1,12 @@
+import hashlib
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from job_agent.profile import ApplicantProfile, Personal
+from job_agent.review import serialize_review
 
 
 MIGRATION = """
@@ -57,6 +60,17 @@ CREATE TABLE IF NOT EXISTS request_answers (
 );
 """
 
+MIGRATION_3 = """
+CREATE TABLE IF NOT EXISTS reviews (
+    review_id TEXT PRIMARY KEY,
+    application_id TEXT NOT NULL UNIQUE REFERENCES applications(application_id),
+    payload_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -72,6 +86,8 @@ class ApplicationStore:
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (1, ?)", (utc_now(),))
             db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_2 + "\nCOMMIT;")
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (2, ?)", (utc_now(),))
+            db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_3 + "\nCOMMIT;")
+            db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (3, ?)", (utc_now(),))
 
     def connect(self):
         return DatabaseConnection(self.path)
@@ -89,6 +105,12 @@ class ApplicationStore:
             if stored is None:
                 db.execute("INSERT INTO profiles VALUES (?, ?, ?, ?)",
                            (profile.profile_id, profile.profile_revision, profile_json, now))
+                db.execute("""UPDATE reviews SET state='INVALIDATED' WHERE state='READY' AND application_id IN
+                              (SELECT application_id FROM applications WHERE profile_id=? AND profile_revision<?)""",
+                           (profile.profile_id, profile.profile_revision))
+                db.execute("""UPDATE applications SET status='NEEDS_REVIEW', updated_at=?
+                              WHERE profile_id=? AND profile_revision<? AND status='READY_FOR_REVIEW'""",
+                           (now, profile.profile_id, profile.profile_revision))
             elif ApplicantProfile.model_validate_json(stored["profile_json"]) != profile:
                 raise ValueError("Profile revision already exists with different facts")
             db.execute(
@@ -134,6 +156,8 @@ class ApplicationStore:
                                 WHERE r.request_id=? AND r.application_id=?""", (request_id, application_id)).fetchone()
             if row is None:
                 raise ValueError("Request does not belong to this application")
+            if row["application_status"] == "CANCELLED":
+                raise ValueError("Application was cancelled")
             if row["question"].casefold() not in {"phone", "phone number"}:
                 raise ValueError("This question requires manual handling")
             profile = ApplicantProfile.model_validate_json(row["profile_json"])
@@ -161,13 +185,35 @@ class ApplicationStore:
             db.execute("INSERT INTO action_journal VALUES (?, ?, ?, 'VERIFIED', ?)",
                        (str(uuid4()), application_id, fact_key, utc_now()))
 
-    def finish(self, application_id: str, status: str, missing: list[str]) -> None:
+    def finish(self, application_id: str, status: str, missing: list[str], review: dict | None = None) -> str:
         if status not in {"READY_FOR_REVIEW", "WAITING_FOR_INPUT"}:
             raise ValueError("Unexpected terminal workflow status")
         if bool(missing) != (status == "WAITING_FOR_INPUT"):
             raise ValueError("Missing-input status is inconsistent with requests")
+        if (review is not None) != (status == "READY_FOR_REVIEW"):
+            raise ValueError("A verified review artifact is required for review status")
         now = utc_now()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if review is not None:
+                application = db.execute("SELECT * FROM applications WHERE application_id=?", (application_id,)).fetchone()
+                if application is None or (review["profile_id"], review["profile_revision"], review["application_url"]) != (
+                    application["profile_id"], application["profile_revision"], application["application_url"]
+                ):
+                    raise ValueError("Review is not scoped to the pinned application")
+                answers = {row["fact_key"] for row in db.execute("""SELECT x.fact_key FROM request_answers x
+                          JOIN user_requests r ON x.request_id=r.request_id WHERE r.application_id=?""", (application_id,))}
+                review = {**review, "application_id": application_id,
+                          "fields": [{**field, "source": "application_answer" if field["fact_key"] in answers else "profile"}
+                                     for field in review["fields"]]}
+                payload, digest = serialize_review(review)
+                newest = db.execute("SELECT MAX(revision) FROM profiles WHERE profile_id=?",
+                                    (application["profile_id"],)).fetchone()[0]
+                state = "READY" if newest == application["profile_revision"] else "INVALIDATED"
+                if state == "INVALIDATED":
+                    status = "NEEDS_REVIEW"
+                db.execute("INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?)",
+                           (str(uuid4()), application_id, digest, payload, state, now))
             result = db.execute(
                 "UPDATE applications SET status=?, updated_at=? WHERE application_id=? AND status='RUNNING'",
                 (status, now, application_id),
@@ -183,6 +229,32 @@ class ApplicationStore:
             db.executemany("INSERT INTO user_requests VALUES (?, ?, ?, 'PENDING', ?)",
                            [(str(uuid4()), application_id, question, now) for question in dict.fromkeys(missing)
                             if question not in existing])
+        return status
+
+    def cancel(self, application_id: str) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            result = db.execute("""UPDATE applications SET status='CANCELLED', updated_at=?
+                                  WHERE application_id=? AND status IN ('CREATED', 'WAITING_FOR_INPUT', 'READY_FOR_REVIEW', 'NEEDS_REVIEW')""",
+                                (utc_now(), application_id))
+            if result.rowcount != 1:
+                raise ValueError("Application cannot be cancelled from its current status")
+            db.execute("UPDATE user_requests SET status='CANCELLED' WHERE application_id=? AND status IN ('PENDING', 'ANSWERED')",
+                       (application_id,))
+            db.execute("UPDATE reviews SET state='CANCELLED' WHERE application_id=? AND state='READY'", (application_id,))
+
+    def review(self, application_id: str) -> dict:
+        with self.connect() as db:
+            result = db.execute("SELECT * FROM reviews WHERE application_id=?", (application_id,)).fetchone()
+            if result is None:
+                raise ValueError("No stored review is available")
+            payload = result["payload_json"]
+            if hashlib.sha256(payload.encode("utf-8")).hexdigest() != result["payload_hash"]:
+                raise ValueError("Stored review content hash does not match")
+            review = dict(result)
+            del review["payload_json"]
+            review["payload"] = json.loads(payload)
+            return review
 
     def fail(self, application_id: str, error_type: str) -> None:
         with self.connect() as db:
@@ -203,6 +275,9 @@ class ApplicationStore:
             application["requests"] = [dict(row) for row in db.execute(
                 "SELECT request_id, question, status FROM user_requests WHERE application_id=? ORDER BY rowid",
                 (application_id,))]
+            review = db.execute("SELECT review_id, payload_hash, state, created_at FROM reviews WHERE application_id=?",
+                                (application_id,)).fetchone()
+            application["review"] = dict(review) if review else None
         return application
 
 
