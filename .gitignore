@@ -1,0 +1,13 @@
+.venv/
+.uv-cache/
+.pytest_cache/
+__pycache__/
+*.pyc
+.env
+*.sqlite*
+*.db
+storage-state.json
+screenshots/
+profiles/*
+!profiles/example.synthetic.json
+application-data/

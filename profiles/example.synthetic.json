@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "profile_id": "demo-applicant",
+  "profile_revision": 1,
+  "personal": {
+    "first_name": "Alex",
+    "last_name": "Example",
+    "email": "alex@example.invalid",
+    "phone": null
+  }
+}
