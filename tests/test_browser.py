@@ -296,3 +296,31 @@ def test_recover_after_abrupt_worker_termination(tmp_path, monkeypatch, capsys):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_remembered_answer_review_and_revocation(fixture_url, tmp_path, monkeypatch, capsys):
+    database = tmp_path / "applications.sqlite3"
+    url = fixture_url.replace("application.html", "missing.html")
+    store = ApplicationStore(database)
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    first = store.create(profile, url)
+    base = ["job-agent", "--database", str(database)]
+    monkeypatch.setattr(sys, "argv", base + ["run", first, "--headless"])
+    main()
+    assert json.loads(capsys.readouterr().out)["status"] == "WAITING_FOR_INPUT"
+    request_id = store.show(first)["requests"][0]["request_id"]
+    store.answer(first, request_id, "+1 555 010 1234")
+    approval = store.remember(first, request_id)
+
+    second = store.create(profile, url)
+    monkeypatch.setattr(sys, "argv", base + ["run", second, "--headless"])
+    main()
+    assert json.loads(capsys.readouterr().out)["status"] == "READY_FOR_REVIEW"
+    field = next(field for field in store.review(second)["payload"]["fields"] if field["fact_key"] == "personal.phone")
+    assert field["approval_id"] == approval
+    assert field["source"] == "approved_answer_memory"
+    assert field["value"] == "+1 555 010 1234"
+    store.revoke_approval(approval)
+    assert store.show(second)["status"] == "NEEDS_REVIEW"
+    assert store.review(second)["state"] == "INVALIDATED"
+    assert store.approved_answers(store.create(profile, url)) == ()

@@ -1,5 +1,6 @@
 from pydantic import BaseModel, Field
 
+from job_agent.answers import ApprovedAnswer, canonical_question
 from job_agent.profile import ApplicantProfile
 
 
@@ -22,6 +23,7 @@ class Binding(BaseModel):
     kind: str = "text"
     field_id: str | None = None
     step_id: str = "form"
+    approval_id: str | None = None
 
 
 FIELD_KEYS = {
@@ -65,8 +67,8 @@ def resolve_fact(profile: ApplicantProfile, fact_key: str):
 
 
 def map_field(field: FieldObservation, profile: ApplicantProfile,
-              allow_documents: bool = False) -> Binding | None:
-    label = " ".join(field.label.casefold().split())
+              allow_documents: bool = False, approved_answers: tuple[ApprovedAnswer, ...] = ()) -> Binding | None:
+    label = canonical_question(field.label)
     if field.kind == "file" and label in {"resume", "resume (pdf)", "resume/cv"}:
         resumes = [doc for doc in profile.documents if doc.kind == "resume"]
         if allow_documents and len(resumes) == 1 and resumes[0].sha256:
@@ -84,9 +86,15 @@ def map_field(field: FieldObservation, profile: ApplicantProfile,
     if key is None:
         return None
     value = resolve_fact(profile, key)
+    approval_id = None
+    if value is None and key == "personal.phone":
+        matches = [answer for answer in approved_answers if answer.question == label and answer.fact_key == key]
+        if len(matches) == 1:
+            value = matches[0].value
+            approval_id = matches[0].approval_id
     if not isinstance(value, str) or not value.strip():
         return None
     if field.kind == "select-one" and field.options.count(value) != 1:
         return None
     return Binding(label=field.label, fact_key=key, value=value, kind=field.kind,
-                   field_id=field.field_id, step_id=field.step_id)
+                   field_id=field.field_id, step_id=field.step_id, approval_id=approval_id)

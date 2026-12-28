@@ -77,6 +77,16 @@ uv run job-agent show $application
 
 The answer is approved for this application only and leaves the canonical profile revision intact. The resumed workflow reopens the original URL, observes the current form and reconciles a fresh draft. An unknown screening question still requires manual handling.
 
+To explicitly allow that answered request to be reused for another application at the exact same URL and profile revision, approve it separately:
+
+```powershell
+$approval = uv run job-agent remember $application REQUEST_ID --days 30
+uv run job-agent answers demo-applicant
+uv run job-agent forget-answer $approval
+```
+
+The `--days` expiry is optional. Reuse requires the same normalized question wording, fact key, URL and current profile revision. Revocation or expiry invalidates any ready review that depended on the approval. The approval list shows metadata; it omits the sensitive answer value.
+
 If the process exits unexpectedly while an application is `RUNNING`, explicitly recover it:
 
 ```powershell

@@ -48,7 +48,7 @@ On recovery the abandoned execution is marked interrupted, the original URL is r
 - The gateway permits writes in the execution stage only and verifies the proposed field binding against the current observation and profile.
 - Multi-step navigation requires a unique explicit fixture next button, verified fields, a known hidden target step and a non-submit button type. The workflow re-observes after navigation and verifies the accumulated draft again at the separate review screen.
 - PDF file reads require an explicit approved root, a relative path contained by that root, a size/type check, and an approved content hash.
-- User-supplied answers are currently supported for a missing phone number. Other required unknown fields stay pending for manual handling.
+- User-supplied answers are currently supported for a missing phone number. Other required unknown fields stay pending for manual handling. Reusable approval requires an explicit separate action, exact question and URL scope, and current profile revision. Approvals can expire or be revoked, which invalidates dependent ready reviews.
 - No browser operation for submission is available. The review command displays the immutable local payload and its hash.
 - Actual profile and review values are sensitive local data. The database and checkpoint files are stored under the local application data directory by default. At-rest encryption and OS-level permissions hardening are still planned.
 

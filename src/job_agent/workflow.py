@@ -7,7 +7,7 @@ from langgraph.types import interrupt
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from job_agent.browser import FixtureGateway, StaleObservationError
-from job_agent.mapping import Binding, FieldObservation, map_field
+from job_agent.mapping import Binding, FieldObservation
 from job_agent.profile import ApplicantProfile
 
 
@@ -26,6 +26,8 @@ class ApplicationState(TypedDict, total=False):
 def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
                    record_action: Callable[[str, str], None] | None = None,
                    checkpointer=None):
+    if gateway.profile != profile:
+        raise ValueError("Workflow and gateway must use the same pinned profile")
     def initialize(state: ApplicationState) -> ApplicationState:
         return {"fields": [], "bindings": [], "current_bindings": [], "missing": [],
                 "status": "RUNNING", "rounds": 0, "action_count": 0, "retries": 0}
@@ -46,7 +48,7 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
                    field.field_id == ref["field_id"] and field.step_id == ref["step_id"]]
         if len(matches) != 1:
             raise StaleObservationError("Field reference is no longer unique")
-        binding = map_field(matches[0], profile, gateway.document_root is not None)
+        binding = gateway.map_binding(matches[0])
         if binding is None or reference(binding) != ref:
             raise StaleObservationError("Field reference no longer resolves to an approved fact")
         return binding
@@ -62,7 +64,7 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
         for field in fields:
             binding = None
             if field.label and labels[identity(field)] == 1:
-                binding = map_field(field, profile, gateway.document_root is not None)
+                binding = gateway.map_binding(field)
             if binding:
                 bindings.append(reference(binding))
             elif field.required:
@@ -106,7 +108,7 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
         completed.extend(state["current_bindings"])
         counts = Counter(identity(field) for field in current_fields)
         if any(identity(field) not in verified and counts[identity(field)] == 1 and
-               map_field(field, profile, gateway.document_root is not None) for field in current_fields):
+               gateway.map_binding(field) for field in current_fields):
             gateway.reobserve()
             return {"bindings": completed, "status": "REOBSERVE"}
         missing = [field.label or "Unlabeled required field" for field in current_fields

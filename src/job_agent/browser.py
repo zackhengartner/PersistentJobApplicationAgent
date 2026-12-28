@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import Page
 
+from job_agent.answers import ApprovedAnswer
 from job_agent.documents import load_document
 from job_agent.mapping import Binding, FieldObservation, map_field
 from job_agent.profile import ApplicantProfile
@@ -34,12 +35,16 @@ class FixtureGateway:
         return True
 
     def __init__(self, page: Page, approved_url: str, profile: ApplicantProfile,
-                 document_root: Path | None = None):
+                 document_root: Path | None = None, approved_answers: tuple[ApprovedAnswer, ...] = ()):
         self.page = page
         self.approved_origin = origin(approved_url)
         self.profile = profile
         self.document_root = document_root
+        self.approved_answers = approved_answers
         self.stage = "OBSERVE"
+
+    def map_binding(self, field: FieldObservation) -> Binding | None:
+        return map_field(field, self.profile, self.document_root is not None, self.approved_answers)
 
     def current_step(self) -> str:
         self.check_origin()
@@ -107,7 +112,7 @@ class FixtureGateway:
                   field.field_id == binding.field_id and field.step_id == binding.step_id]
         if len(fields) != 1:
             raise StaleObservationError("Binding does not match a current verified profile fact")
-        if map_field(fields[0], self.profile, self.document_root is not None) != binding:
+        if self.map_binding(fields[0]) != binding:
             raise ValueError("Binding does not match a current verified profile fact")
         control = self._control(binding)
         if control.count() != 1 or not control.is_visible() or not control.is_enabled():

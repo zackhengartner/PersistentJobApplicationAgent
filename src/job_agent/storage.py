@@ -1,10 +1,11 @@
 import hashlib
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from job_agent.answers import ApprovedAnswer, canonical_question
 from job_agent.profile import ApplicantProfile, Personal
 from job_agent.review import serialize_review
 
@@ -88,6 +89,30 @@ CREATE TABLE IF NOT EXISTS action_attempts (
 );
 """
 
+MIGRATION_5 = """
+CREATE TABLE IF NOT EXISTS approved_answers (
+    approval_id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    profile_revision INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    scope_url TEXT NOT NULL,
+    fact_key TEXT NOT NULL,
+    answer_value TEXT NOT NULL,
+    source_request_id TEXT NOT NULL REFERENCES request_answers(request_id),
+    approved_at TEXT NOT NULL,
+    expires_at TEXT,
+    revoked_at TEXT,
+    FOREIGN KEY (profile_id, profile_revision) REFERENCES profiles(profile_id, revision)
+);
+CREATE TABLE IF NOT EXISTS review_approvals (
+    review_id TEXT NOT NULL REFERENCES reviews(review_id),
+    approval_id TEXT NOT NULL REFERENCES approved_answers(approval_id),
+    PRIMARY KEY (review_id, approval_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_answer_scope ON approved_answers(profile_id, profile_revision, question, scope_url, fact_key)
+WHERE revoked_at IS NULL;
+"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -107,6 +132,8 @@ class ApplicationStore:
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (3, ?)", (utc_now(),))
             db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_4 + "\nCOMMIT;")
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (4, ?)", (utc_now(),))
+            db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_5 + "\nCOMMIT;")
+            db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (5, ?)", (utc_now(),))
 
     def connect(self):
         return DatabaseConnection(self.path)
@@ -184,7 +211,7 @@ class ApplicationStore:
                 raise ValueError("Request does not belong to this application")
             if row["application_status"] == "CANCELLED":
                 raise ValueError("Application was cancelled")
-            if row["question"].casefold() not in {"phone", "phone number"}:
+            if canonical_question(row["question"]) not in {"phone", "phone number"}:
                 raise ValueError("This question requires manual handling")
             profile = ApplicantProfile.model_validate_json(row["profile_json"])
             if profile.personal.phone is not None:
@@ -205,6 +232,73 @@ class ApplicationStore:
                 raise ValueError("A different phone answer is already approved for this application")
             db.execute("INSERT INTO request_answers VALUES (?, 'personal.phone', ?, ?)", (request_id, phone, utc_now()))
             db.execute("UPDATE user_requests SET status='ANSWERED' WHERE request_id=?", (request_id,))
+
+    def remember(self, application_id: str, request_id: str, days: int | None = None) -> str:
+        if days is not None and not 1 <= days <= 3650:
+            raise ValueError("Approval expiry must be between 1 and 3650 days")
+        now = utc_now()
+        expires = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat() if days is not None else None
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT r.question, r.status, a.status AS application_status,
+                                       a.profile_id, a.profile_revision, a.application_url, x.fact_key, x.answer_value
+                                FROM user_requests r JOIN applications a ON a.application_id=r.application_id
+                                JOIN request_answers x ON x.request_id=r.request_id
+                                WHERE r.application_id=? AND r.request_id=?""", (application_id, request_id)).fetchone()
+            if row is None or row["status"] not in {"ANSWERED", "RESOLVED"} or row["application_status"] == "CANCELLED":
+                raise ValueError("An answered request from this application is required")
+            newest = db.execute("SELECT MAX(revision) FROM profiles WHERE profile_id=?", (row["profile_id"],)).fetchone()[0]
+            if newest != row["profile_revision"]:
+                raise ValueError("Approval requires the current profile revision")
+            question = canonical_question(row["question"])
+            scope = (row["profile_id"], row["profile_revision"], question, row["application_url"], row["fact_key"])
+            existing = db.execute("""SELECT approval_id, answer_value, expires_at FROM approved_answers
+                                     WHERE profile_id=? AND profile_revision=? AND question=? AND scope_url=? AND fact_key=?
+                                     AND revoked_at IS NULL""", scope).fetchone()
+            if existing is not None:
+                if existing["expires_at"] is not None and existing["expires_at"] <= now:
+                    db.execute("UPDATE approved_answers SET revoked_at=? WHERE approval_id=?", (now, existing["approval_id"]))
+                elif existing["answer_value"] == row["answer_value"]:
+                    return existing["approval_id"]
+                else:
+                    raise ValueError("A different answer is already approved for this scope; revoke it first")
+            approval_id = str(uuid4())
+            db.execute("INSERT INTO approved_answers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                       (approval_id, *scope, row["answer_value"], request_id, now, expires))
+        return approval_id
+
+    def approved_answers(self, application_id: str) -> tuple[ApprovedAnswer, ...]:
+        with self.connect() as db:
+            rows = db.execute("""SELECT x.approval_id, x.question, x.fact_key, x.answer_value AS value
+                                 FROM approved_answers x JOIN applications a ON x.profile_id=a.profile_id
+                                 AND x.profile_revision=a.profile_revision AND x.scope_url=a.application_url
+                                 WHERE a.application_id=? AND x.revoked_at IS NULL AND (x.expires_at IS NULL OR x.expires_at>?)
+                                 AND NOT EXISTS (SELECT 1 FROM profiles p WHERE p.profile_id=a.profile_id AND p.revision>a.profile_revision)
+                                 ORDER BY x.approved_at""", (application_id, utc_now())).fetchall()
+            return tuple(ApprovedAnswer.model_validate(dict(row)) for row in rows)
+
+    def list_approvals(self, profile_id: str) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("""SELECT approval_id, profile_id, profile_revision, question,
+                     scope_url, fact_key, source_request_id, approved_at, expires_at, revoked_at FROM approved_answers WHERE profile_id=?
+                     ORDER BY approved_at""", (profile_id,))]
+
+    def _invalidate_expired_reviews(self, db: sqlite3.Connection) -> None:
+        now = utc_now()
+        db.execute("""UPDATE reviews SET state='INVALIDATED' WHERE state='READY' AND review_id IN
+                      (SELECT r.review_id FROM review_approvals r JOIN approved_answers a ON r.approval_id=a.approval_id
+                       WHERE a.revoked_at IS NOT NULL OR a.expires_at<=?)""", (now,))
+        db.execute("""UPDATE applications SET status='NEEDS_REVIEW', updated_at=? WHERE status='READY_FOR_REVIEW'
+                      AND application_id IN (SELECT application_id FROM reviews WHERE state='INVALIDATED')""", (now,))
+
+    def revoke_approval(self, approval_id: str) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            result = db.execute("UPDATE approved_answers SET revoked_at=? WHERE approval_id=? AND revoked_at IS NULL",
+                                (utc_now(), approval_id))
+            if result.rowcount != 1:
+                raise ValueError("Active approval not found")
+            self._invalidate_expired_reviews(db)
 
     def record_action(self, application_id: str, fact_key: str, field_label: str = "") -> None:
         with self.connect() as db:
@@ -239,17 +333,34 @@ class ApplicationStore:
                     raise ValueError("Review is not scoped to the pinned application")
                 answers = {row["fact_key"] for row in db.execute("""SELECT x.fact_key FROM request_answers x
                           JOIN user_requests r ON x.request_id=r.request_id WHERE r.application_id=?""", (application_id,))}
-                review = {**review, "application_id": application_id,
-                          "fields": [{**field, "source": "application_answer" if field["fact_key"] in answers else "profile"}
-                                     for field in review["fields"]]}
+                fields = []
+                memory_ids = set()
+                memory_invalid = False
+                for field in review["fields"]:
+                    source = "application_answer" if field["fact_key"] in answers else "profile"
+                    if field.get("approval_id"):
+                        memory = db.execute("SELECT * FROM approved_answers WHERE approval_id=?", (field["approval_id"],)).fetchone()
+                        if (memory is None or memory["profile_id"] != application["profile_id"]
+                                or memory["profile_revision"] != application["profile_revision"] or memory["scope_url"] != application["application_url"]
+                                or memory["question"] != canonical_question(field["label"]) or memory["fact_key"] != field["fact_key"]
+                                or memory["answer_value"] != field["value"]):
+                            raise ValueError("Review answer memory is not scoped to the application")
+                        source = "approved_answer_memory"
+                        memory_ids.add(field["approval_id"])
+                        memory_invalid = memory_invalid or memory["revoked_at"] is not None or (
+                            memory["expires_at"] is not None and memory["expires_at"] <= now)
+                    fields.append({**field, "source": source})
+                review = {**review, "application_id": application_id, "fields": fields}
                 payload, digest = serialize_review(review)
                 newest = db.execute("SELECT MAX(revision) FROM profiles WHERE profile_id=?",
                                     (application["profile_id"],)).fetchone()[0]
-                state = "READY" if newest == application["profile_revision"] else "INVALIDATED"
+                state = "READY" if newest == application["profile_revision"] and not memory_invalid else "INVALIDATED"
                 if state == "INVALIDATED":
                     status = "NEEDS_REVIEW"
+                review_id = str(uuid4())
                 db.execute("INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?)",
-                           (str(uuid4()), application_id, digest, payload, state, now))
+                           (review_id, application_id, digest, payload, state, now))
+                db.executemany("INSERT INTO review_approvals VALUES (?, ?)", [(review_id, approval) for approval in memory_ids])
             result = db.execute(
                 "UPDATE applications SET status=?, updated_at=? WHERE application_id=? AND status='RUNNING'",
                 (status, now, application_id),
@@ -283,6 +394,7 @@ class ApplicationStore:
 
     def review(self, application_id: str) -> dict:
         with self.connect() as db:
+            self._invalidate_expired_reviews(db)
             result = db.execute("SELECT * FROM reviews WHERE application_id=?", (application_id,)).fetchone()
             if result is None:
                 raise ValueError("No stored review is available")
@@ -304,6 +416,7 @@ class ApplicationStore:
 
     def show(self, application_id: str) -> dict:
         with self.connect() as db:
+            self._invalidate_expired_reviews(db)
             result = db.execute("SELECT * FROM applications WHERE application_id=?",
                                 (application_id,)).fetchone()
             if result is None:

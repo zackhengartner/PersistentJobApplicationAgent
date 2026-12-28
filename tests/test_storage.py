@@ -82,3 +82,30 @@ def test_cancelled_request_cannot_be_answered_or_resumed(tmp_path):
         storage.answer(application_id, request_id, "+1 555 010 1234")
     with pytest.raises(ValueError, match="Cannot start"):
         storage.begin(application_id, resume=True)
+
+
+def test_reusable_answers_are_explicit_url_and_revision_scoped(tmp_path):
+    storage = ApplicationStore(tmp_path / "applications.sqlite3")
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    url = "http://127.0.0.1/missing.html"
+    source_id = storage.create(profile, url)
+    same_id = storage.create(profile, url)
+    other_id = storage.create(profile, url + "?other=1")
+    storage.begin(source_id)
+    storage.finish(source_id, "WAITING_FOR_INPUT", ["Phone number"])
+    request_id = storage.show(source_id)["requests"][0]["request_id"]
+    storage.answer(source_id, request_id, "+1 555 010 1234")
+    assert storage.approved_answers(same_id) == ()
+    approval = storage.remember(source_id, request_id, 7)
+    assert storage.remember(source_id, request_id) == approval
+    assert storage.approved_answers(same_id)[0].approval_id == approval
+    assert storage.approved_answers(other_id) == ()
+    assert "answer_value" not in storage.list_approvals(profile.profile_id)[0]
+    with storage.connect() as db:
+        db.execute("UPDATE approved_answers SET expires_at='2000-01-01T00:00:00+00:00' WHERE approval_id=?", (approval,))
+    assert storage.approved_answers(same_id) == ()
+    assert storage.remember(source_id, request_id) != approval
+    profile.profile_revision += 1
+    newer_id = storage.create(profile, url)
+    assert storage.approved_answers(same_id) == ()
+    assert storage.approved_answers(newer_id) == ()
