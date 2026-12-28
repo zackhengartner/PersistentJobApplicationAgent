@@ -1,6 +1,6 @@
+import re
 from datetime import date
 from pathlib import Path, PurePosixPath, PureWindowsPath
-import re
 from typing import Literal
 from urllib.parse import urlsplit
 

@@ -1,7 +1,8 @@
+import os
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
-import os
 
 
 @contextmanager
@@ -17,7 +18,7 @@ def application_lock(database: Path, application_id: str):
             stream.write(b"\0")
             stream.flush()
         stream.seek(0)
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             try:

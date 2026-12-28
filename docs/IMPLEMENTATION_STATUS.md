@@ -4,8 +4,8 @@
 
 - [x] P0.01 Inspect workspace and initialize Git locally.
 - [x] P0.02 Configure and resolve Python dependencies, lock and verification.
-- [ ] P0.03 Lint/type/test tools and consistent runtime conventions (pytest and synchronous Playwright/LangGraph already configured).
-- [x] P0.04 Typed canonical profile, field observations and bindings (initial schema).
+- [x] P0.03 Ruff, mypy and pytest; synchronous Playwright and LangGraph runtime conventions.
+- [ ] P0.04 Typed canonical profile, field observations, bindings and application graph state implemented. Normalized job/event models are deferred to discovery.
 - [x] P0.05 Synthetic profile and harmless PDF resume fixture.
 - [x] P0.06 Profile validation and approved PDF document root resolution with hash verification.
 - [x] P0.07 Initial SQLite schema, migration history, profile revisions, application records, verified action journal, and pending requests.
@@ -52,3 +52,5 @@ The first slice uses local forms with ordinary text controls, native selects, an
 After implementing hashed review artifacts and cancellation, `python -m pytest -x` returned **20 passed in 38.02s**. Tests verify review provenance for the supplied application-specific answer, review invalidation on a newer profile revision, and cancellation before response or resume. Stored review payloads are local and intentionally contain verified values for user inspection. Status output exposes only references and the review hash.
 
 After adding cross-process locking, explicit abandoned-run recovery and per-attempt journals, `python -m pytest -x` returned **22 passed in 54.28s**. The browser integration tests simulate an abandoned run with an existing paused checkpoint, confirm that a concurrent process cannot take the lock, and kill an actual browser worker process while the fixture request is pending. Recovery re-observes the fixture and reaches review with the same thread ID, while interrupted runs remain in the history.
+
+Development tooling: Ruff 0.17.8 and mypy 2.5.0 are locked development dependencies. `ruff check src tests` returned all checks passed; `mypy src/job_agent` returned no issues in 11 source files; `python -m pytest -x` returned **22 passed in 50.57s**. A clean `uv sync --locked --python 3.12` also succeeded. The architecture document describes the current workflow, persistence boundaries, lifecycle and security scope.

@@ -8,6 +8,7 @@ def build_review(profile: ApplicantProfile, url: str, page_title: str, bindings:
     fields = []
     for binding in bindings:
         fact_key = binding["fact_key"]
+        value: object
         if binding["kind"] == "file":
             document = next(doc for doc in profile.documents if f"documents.{doc.id}" == fact_key)
             value = {"document_id": document.id, "label": document.label, "sha256": document.sha256}

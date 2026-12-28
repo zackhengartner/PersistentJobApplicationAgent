@@ -12,9 +12,9 @@ from playwright.sync_api import sync_playwright
 
 from job_agent.browser import FixtureGateway, origin
 from job_agent.cli import main
+from job_agent.locking import application_lock
 from job_agent.mapping import Binding
 from job_agent.profile import ApplicantProfile
-from job_agent.locking import application_lock
 from job_agent.storage import ApplicationStore
 from job_agent.workflow import build_workflow
 

@@ -1,15 +1,15 @@
 import argparse
-from contextlib import nullcontext
-from getpass import getpass
 import json
 import os
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
+from getpass import getpass
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
+from playwright.sync_api import sync_playwright
 
 from job_agent.adapters import AdapterRegistry
 from job_agent.browser import origin
@@ -50,7 +50,7 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
         gateway = AdapterRegistry().open(page, url, profile, document_root)
         graph = build_workflow(gateway, profile, record_action, checkpointer)
         config = {"configurable": {"thread_id": application_id}, "recursion_limit": 30} if checkpointer else {"recursion_limit": 30}
-        graph_input = {"fields": [], "bindings": [], "missing": [], "status": "RUNNING"} if recover else {}
+        graph_input: dict | Command = {"fields": [], "bindings": [], "missing": [], "status": "RUNNING"} if recover else {}
         if resume and checkpointer:
             snapshot = graph.get_state(config)
             if snapshot.next == ("await_input",):

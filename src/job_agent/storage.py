@@ -8,7 +8,6 @@ from uuid import uuid4
 from job_agent.profile import ApplicantProfile, Personal
 from job_agent.review import serialize_review
 
-
 MIGRATION = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,

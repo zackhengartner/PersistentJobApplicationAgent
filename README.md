@@ -19,6 +19,14 @@ uv run job-agent profiles/example.synthetic.json http://127.0.0.1:8765/applicati
 uv run pytest
 ```
 
+Development checks:
+
+```powershell
+uv run ruff check src tests
+uv run mypy src/job_agent
+uv run pytest
+```
+
 The draft is filled using exact verified labels. Unknown required fields cause `WAITING_FOR_INPUT`. The CLI prints fact references and stops at review. Real ATS adapters are planned.
 
 To exercise a select, URL input, and synthetic PDF upload, run:

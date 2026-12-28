@@ -3,7 +3,6 @@ from pathlib import Path
 
 from job_agent.profile import Document
 
-
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 
 
