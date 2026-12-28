@@ -28,6 +28,8 @@ def build_review(profile: ApplicantProfile, url: str, page_title: str, bindings:
                  "step_id": binding.get("step_id", "form")}
         if approval:
             field["approval_id"] = approval
+        if binding.get("mapping_source") == "agent":
+            field["mapping_source"] = "agent"
         fields.append(field)
     return {"profile_id": profile.profile_id, "profile_revision": profile.profile_revision,
             "application_url": url, "page_title": page_title, "fields": fields}

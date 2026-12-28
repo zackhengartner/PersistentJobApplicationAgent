@@ -6,7 +6,7 @@ from playwright.sync_api import BrowserContext, Page, Route
 
 from job_agent.answers import ApprovedAnswer
 from job_agent.documents import load_document
-from job_agent.mapping import Binding, FieldObservation, map_field
+from job_agent.mapping import Binding, FieldObservation, map_agent_field, map_field
 from job_agent.profile import ApplicantProfile
 
 
@@ -63,10 +63,32 @@ class FixtureGateway:
         self.profile = profile
         self.document_root = document_root
         self.approved_answers = approved_answers
+        self.agent_mappings: dict[tuple[str, str], tuple[str, str, str]] = {}
         self.stage = "OBSERVE"
 
     def map_binding(self, field: FieldObservation) -> Binding | None:
-        return map_field(field, self.profile, self.document_root is not None, self.approved_answers)
+        binding = map_field(field, self.profile, self.document_root is not None, self.approved_answers)
+        if binding is not None:
+            return binding
+        key = (field.step_id, field.field_id or field.label)
+        mapping = self.agent_mappings.get(key)
+        if mapping is not None and mapping[:2] == (field.label, field.kind):
+            return map_agent_field(field, self.profile, mapping[2])
+        return None
+
+    def authorize_agent_mappings(self, proposals: list[tuple[FieldObservation, str]]) -> None:
+        if self.stage != "OBSERVE":
+            raise ValueError("Agent mapping authorization requires observation stage")
+        current = self.observe()
+        accepted = {}
+        for field, fact_key in proposals:
+            key = (field.step_id, field.field_id or field.label)
+            matches = [item for item in current if (item.step_id, item.field_id or item.label) == key]
+            if (len(matches) != 1 or matches[0] != field or key in accepted or self.map_binding(field) is not None
+                    or map_agent_field(field, self.profile, fact_key) is None):
+                raise ValueError("Proposed agent mapping is not authorized for the current field")
+            accepted[key] = (field.label, field.kind, fact_key)
+        self.agent_mappings.update(accepted)
 
     def current_step(self) -> str:
         self.check_origin()

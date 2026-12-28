@@ -12,10 +12,12 @@ from langgraph.types import Command
 from playwright.sync_api import sync_playwright
 
 from job_agent.adapters import AdapterRegistry
+from job_agent.agents import ApplicationAgent, ConservativeMockAgent
 from job_agent.answers import ApprovedAnswer
 from job_agent.browser import origin, restrict_fixture_requests
 from job_agent.locking import application_lock
 from job_agent.manual_submit import manual_handoff
+from job_agent.ollama_agent import OllamaAgent, OllamaSettings
 from job_agent.profile import ApplicantProfile
 from job_agent.review import build_review
 from job_agent.storage import ApplicationStore
@@ -31,7 +33,8 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
                 resume: bool = False,
                 recover: bool = False,
                 approved_answers: tuple[ApprovedAnswer, ...] = (),
-                record_resume: Callable[[], tuple[ApplicantProfile, str, tuple[ApprovedAnswer, ...]]] | None = None) -> dict:
+                record_resume: Callable[[], tuple[ApplicantProfile, str, tuple[ApprovedAnswer, ...]]] | None = None,
+                agent: ApplicationAgent | None = None) -> dict:
     checkpoint_context = SqliteSaver.from_conn_string(str(checkpoint_path)) if checkpoint_path else nullcontext(None)
     with checkpoint_context as checkpointer, sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless)
@@ -42,7 +45,7 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
         page.set_default_navigation_timeout(15000)
         page.goto(url)
         gateway = AdapterRegistry().open(page, url, profile, document_root, approved_answers)
-        graph = build_workflow(gateway, profile, record_action, checkpointer)
+        graph = build_workflow(gateway, profile, record_action, checkpointer, agent)
         config = {"configurable": {"thread_id": application_id}, "recursion_limit": 64} if checkpointer else {"recursion_limit": 64}
         graph_input: dict | Command = {"fields": [], "bindings": [], "missing": [], "status": "RUNNING"} if recover else {}
         if resume and checkpointer:
@@ -57,6 +60,9 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
                        "filled": [b["fact_key"] for b in result["bindings"]]}
             if result.get("manual_handoff"):
                 summary["manual_handoff"] = True
+            if agent is not None:
+                summary["agent_calls"] = result.get("agent_calls", 0)
+                summary["agent_errors"] = result.get("agent_errors", 0)
             if record_result is not None:
                 review = build_review(profile, url, page.title(), result["bindings"], approved_answers) if result["status"] == "READY_FOR_REVIEW" else None
                 summary["status"] = record_result(result["status"], result["missing"], review)
@@ -76,7 +82,7 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
                 if resumed_url != url:
                     raise ValueError("Application URL changed during manual intervention")
             gateway = AdapterRegistry().open(page, url, profile, document_root, approved_answers)
-            graph = build_workflow(gateway, profile, record_action, checkpointer)
+            graph = build_workflow(gateway, profile, record_action, checkpointer, agent)
             graph_input = Command(resume={"reobserve": True, "same_session": True}) if checkpointer else {}
         browser.close()
         return summary
@@ -85,6 +91,16 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
 def default_database() -> Path:
     root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
     return root / "job-agent-harness" / "applications.sqlite3"
+
+
+def add_agent_options(parser: argparse.ArgumentParser) -> None:
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mock-agent", action="store_true")
+    mode.add_argument("--ollama-model", help="Explicit tag of an installed local model")
+    parser.add_argument("--ollama-port", type=int, default=11434)
+    parser.add_argument("--model-timeout", type=float, default=60)
+    parser.add_argument("--model-context", type=int, default=4096)
+    parser.add_argument("--model-max-tokens", type=int, default=512)
 
 
 def main() -> None:
@@ -98,6 +114,7 @@ def main() -> None:
         command.add_argument("url")
     demo.add_argument("--headless", action="store_true")
     demo.add_argument("--document-root", type=Path)
+    add_agent_options(demo)
     run = commands.add_parser("run", help="Run an application by ID")
     resume = commands.add_parser("resume", help="Reopen a paused application and re-observe its form")
     recover = commands.add_parser("recover", help="Recover an abandoned running application from a fresh browser")
@@ -105,10 +122,15 @@ def main() -> None:
         command.add_argument("application_id")
         command.add_argument("--headless", action="store_true")
         command.add_argument("--document-root", type=Path)
+        add_agent_options(command)
     answer = commands.add_parser("answer", help="Answer a supported pending question for one application")
     answer.add_argument("application_id")
     answer.add_argument("request_id")
     answer.add_argument("--value", help="For synthetic tests; omit to enter privately")
+    draft = commands.add_parser("draft", help="Preview a factual screening draft from selected verified experience descriptions")
+    draft.add_argument("application_id")
+    draft.add_argument("request_id")
+    draft.add_argument("--fact-ref", action="append", default=[])
     remember = commands.add_parser("remember", help="Approve a specific answered request for reuse at this exact URL")
     remember.add_argument("application_id")
     remember.add_argument("request_id")
@@ -129,12 +151,18 @@ def main() -> None:
     handoff.add_argument("--document-root", type=Path)
 
     arguments = sys.argv[1:]
-    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "resume", "recover", "answer", "remember", "answers", "forget-answer", "show", "review", "cancel", "handoff"}:
+    if arguments and not arguments[0].startswith("-") and arguments[0] not in {"demo", "create", "run", "resume", "recover", "answer", "draft", "remember", "answers", "forget-answer", "show", "review", "cancel", "handoff"}:
         arguments.insert(0, "demo")
     args = parser.parse_args(arguments)
+    agent: ApplicationAgent | None = None
+    if getattr(args, "mock_agent", False):
+        agent = ConservativeMockAgent()
+    elif getattr(args, "ollama_model", None):
+        agent = OllamaAgent(OllamaSettings(args.ollama_model, args.ollama_port, args.model_timeout,
+                                           args.model_context, args.model_max_tokens))
     if args.command == "demo":
         run_browser(ApplicantProfile.load(args.profile), args.url, args.headless,
-                    document_root=args.document_root)
+                    document_root=args.document_root, agent=agent)
         return
 
     args.database = args.database.resolve()
@@ -156,6 +184,8 @@ def main() -> None:
         value = args.value if args.value is not None else getpass("Answer: ")
         store.answer(args.application_id, args.request_id, value)
         print("Answer recorded for this application.")
+    elif args.command == "draft":
+        print(json.dumps(store.screening_draft(args.application_id, args.request_id, args.fact_ref), indent=2))
     elif args.command == "remember":
         print(store.remember(args.application_id, args.request_id, args.days))
     elif args.command == "answers":
@@ -186,7 +216,7 @@ def main() -> None:
                             application_id=args.application_id,
                             resume=is_resume, recover=is_recovery,
                             approved_answers=store.approved_answers(args.application_id),
-                            record_resume=continue_manual)
+                            record_resume=continue_manual, agent=agent)
             except BaseException as error:
                 store.fail(args.application_id, type(error).__name__)
                 raise

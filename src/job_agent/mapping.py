@@ -24,6 +24,7 @@ class Binding(BaseModel):
     field_id: str | None = None
     step_id: str = "form"
     approval_id: str | None = None
+    mapping_source: str = "deterministic"
 
 
 FIELD_KEYS = {
@@ -51,6 +52,15 @@ RECORD_KEYS = {
                    "start date": "start_date", "end date": "end_date"},
 }
 
+AGENT_ALIAS_KEYS = {
+    "given name": "personal.first_name",
+    "family name": "personal.last_name",
+    "surname": "personal.last_name",
+    "e-mail address": "personal.email",
+    "contact telephone": "personal.phone",
+    "personal website": "links.portfolio",
+}
+
 
 def resolve_fact(profile: ApplicantProfile, fact_key: str):
     group, _, remainder = fact_key.partition(".")
@@ -64,6 +74,27 @@ def resolve_fact(profile: ApplicantProfile, fact_key: str):
     for segment in fact_key.split("."):
         value = getattr(value, segment)
     return value
+
+
+def agent_candidates(field: FieldObservation, profile: ApplicantProfile) -> list[str]:
+    if field.record_kind or field.record_id or field.kind not in {"text", "email", "tel", "url"}:
+        return []
+    key = AGENT_ALIAS_KEYS.get(canonical_question(field.label))
+    if key is None:
+        return []
+    expected_kinds = {
+        "personal.first_name": {"text"}, "personal.last_name": {"text"}, "personal.email": {"text", "email"},
+        "personal.phone": {"text", "tel"}, "links.portfolio": {"text", "url"},
+    }
+    value = resolve_fact(profile, key)
+    return [key] if isinstance(value, str) and value.strip() and field.kind in expected_kinds[key] else []
+
+
+def map_agent_field(field: FieldObservation, profile: ApplicantProfile, fact_key: str) -> Binding | None:
+    if fact_key not in agent_candidates(field, profile):
+        return None
+    return Binding(label=field.label, fact_key=fact_key, value=resolve_fact(profile, fact_key), kind=field.kind,
+                   field_id=field.field_id, step_id=field.step_id, mapping_source="agent")
 
 
 def map_field(field: FieldObservation, profile: ApplicantProfile,

@@ -12,6 +12,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from playwright.sync_api import sync_playwright
 
+from job_agent.agents import ConservativeMockAgent, ScriptedAgent
 from job_agent.browser import FixtureGateway, StaleObservationError, origin
 from job_agent.cli import main
 from job_agent.locking import application_lock
@@ -191,6 +192,59 @@ def test_handoff_pauses_before_controls_and_rechecks_after_manual_action(fixture
         assert result["status"] == "READY_FOR_REVIEW"
         assert page.locator("#first").input_value() == "Alex"
         browser.close()
+
+
+@pytest.mark.parametrize("mode", ["deterministic", "mock", "malformed", "forged"])
+def test_agent_mapping_never_receives_values_or_bypasses_gateway(fixture_url, mode):
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    url = fixture_url.replace("application.html", "ambiguous.html")
+    contexts = []
+
+    def proposal(context):
+        contexts.append(context.model_dump_json())
+        if mode == "malformed":
+            return "not JSON"
+        return {"schema_version": 1, "observation_id": context.observation_id, "tool_name": "map_fields",
+                "arguments": {"bindings": [{"field_id": context.fields[0].field_id, "profile_key": "personal.email"}]}}
+
+    agent = None if mode == "deterministic" else ConservativeMockAgent() if mode == "mock" else ScriptedAgent(proposal)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(url)
+        result = build_workflow(FixtureGateway(page, url, profile), profile, agent=agent).invoke({})
+        assert page.locator("#email").input_value() == "alex@example.invalid"
+        assert page.locator("#unverified").input_value() == ""
+        assert result["status"] == ("READY_FOR_REVIEW" if mode == "mock" else "WAITING_FOR_INPUT")
+        assert page.locator("#given").input_value() == ("Alex" if mode == "mock" else "")
+        assert result["agent_calls"] == (0 if mode == "deterministic" else 1 if mode == "mock" else 2)
+        assert result["agent_errors"] == (2 if mode in {"malformed", "forged"} else 0)
+        for serialized in contexts:
+            assert "Alex" not in serialized and "alex@example.invalid" not in serialized
+            assert "sponsorship" not in serialized
+        if mode == "mock":
+            assert any(ref["mapping_source"] == "agent" for ref in result["bindings"])
+        browser.close()
+
+
+def test_screening_draft_does_not_autofill(fixture_url, tmp_path, monkeypatch, capsys):
+    url = fixture_url.replace("application.html", "screening.html")
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    profile.employment[0].description = "Implemented a synthetic API integration."
+    database = tmp_path / "applications.sqlite3"
+    store = ApplicationStore(database)
+    application_id = store.create(profile, url)
+    base = ["job-agent", "--database", str(database)]
+    monkeypatch.setattr(sys, "argv", base + ["run", application_id, "--headless"])
+    main()
+    assert json.loads(capsys.readouterr().out)["status"] == "WAITING_FOR_INPUT"
+    request_id = store.show(application_id)["requests"][0]["request_id"]
+    monkeypatch.setattr(sys, "argv", base + ["draft", application_id, request_id, "--fact-ref", "employment.exp_1.description"])
+    main()
+    assert json.loads(capsys.readouterr().out)["text"] == "Implemented a synthetic API integration."
+    monkeypatch.setattr(sys, "argv", base + ["resume", application_id, "--headless"])
+    main()
+    assert json.loads(capsys.readouterr().out)["status"] == "WAITING_FOR_INPUT"
 
 
 def test_cli_stores_browser_result(fixture_url, tmp_path, monkeypatch, capsys):

@@ -60,3 +60,22 @@ Multi-step and bounded recovery: `ruff check src tests` and `mypy src/job_agent`
 Reusable answer memory: Ruff and mypy passed (12 source files); `python -m pytest -x` returned **29 passed in 65.31s**. Tests verify explicit approval, exact question wording, URL and revision scope, expiry, application-specific defaults, remembered-answer browser review provenance and invalidation of a review after revocation.
 
 Manual handoff and controlled confirmation: Ruff and mypy passed (13 source files); `python -m pytest -x` returned **36 passed in 78.75s**. Tests verify that login, CAPTCHA and consent fixtures pause before protected controls are written and proceed after simulated human intervention and live re-observation. The manual submission fixture checks the exact review hash, rebuilds the draft, requires a simulated human fixture action for confirmation, rejects altered review values and records closed/abandoned handoffs as uncertain. The full Phase 1 exit is now verified against local synthetic fixtures. Real employer forms and account sessions remain outside this milestone.
+
+## Phase 2 — agent/provider integration
+
+- [x] P2.01 Versioned synchronous `ApplicationAgent` protocol and typed mapping/input/abstention decisions.
+- [x] P2.02 Mock provider and rejection of malformed, stale, out-of-scope and disallowed proposals.
+- [ ] P2.03 Agent graph node for bounded alternate-label mapping implemented; permitted screening draft work pending.
+- [ ] P2.04 Ollama structured loopback transport implemented and tested against a mock HTTP service; actual local runtime/model compatibility pending.
+- [x] P2.05 Configurable local model tag, context, output, timeout, call and retry budgets.
+- [x] P2.06 Bounded observation and fact-key context with no applicant values sent to the provider.
+- [x] P2.07 Initial extractive screening draft with explicitly selected verified description references, provenance/hash, and abstention; draft-only human review boundary.
+- [ ] P2.08 Six-fixture benchmark implemented; deterministic and mock baseline reports recorded, actual 4B and 8B GPU runs pending.
+- [ ] P2.09 Optional hosted provider pending explicit authorization and billing/data-sharing configuration.
+- [x] P2.10 Python custom agent example in `docs/AGENT_GUIDE.md`.
+
+Baseline benchmark results on six controlled fixtures: deterministic **23/25 verified facts, 5/6 matching statuses, zero unexpected facts**; mock **25/25 verified facts, 6/6 matching statuses, zero unexpected facts**. Individual case latency is recorded in `evaluations/reports/`. These are synthetic baseline measurements. Local-model VRAM and latency measurements require an installed model runtime.
+
+Screening draft preview: the CLI generates a local, extractive draft only for supported relevant-experience questions and explicitly selected profile description references. Unsupported questions, missing evidence and sensitive fact keys abstain. A draft never becomes a filled field automatically. `show` exposes draft metadata and hash while `draft` displays the local text for human inspection.
+
+Verification: `ruff check src tests evaluations` returned all checks passed; `mypy src/job_agent` returned no issues in 16 source files; `python -m pytest -x` returned **51 passed in 84.38s**. The local provider transport was exercised against a mock HTTP server, including strict structured proposals, installed-model checks, local-only requests, response metrics and rejection of cloud-model metadata. No Ollama executable was found in the inspected environment, and the default loopback API was not reachable, so actual 4B/8B inference and GPU benchmarks remain outstanding.

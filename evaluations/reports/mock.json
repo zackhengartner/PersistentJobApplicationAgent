@@ -1,0 +1,150 @@
+{
+  "provider": "mock",
+  "python": "3.12.13",
+  "platform": "Windows",
+  "profile_revision": 3,
+  "cases": [
+    {
+      "fixture": "application.html",
+      "iteration": 1,
+      "status": "READY_FOR_REVIEW",
+      "expected_status": "READY_FOR_REVIEW",
+      "expected_facts": [
+        "personal.email",
+        "personal.first_name",
+        "personal.last_name"
+      ],
+      "verified_facts": [
+        "personal.email",
+        "personal.first_name",
+        "personal.last_name"
+      ],
+      "correct_facts": 3,
+      "unexpected_facts": [],
+      "agent_calls": 0,
+      "agent_errors": 0,
+      "elapsed_ms": 973.2
+    },
+    {
+      "fixture": "ambiguous.html",
+      "iteration": 1,
+      "status": "READY_FOR_REVIEW",
+      "expected_status": "READY_FOR_REVIEW",
+      "expected_facts": [
+        "personal.email",
+        "personal.first_name",
+        "personal.last_name"
+      ],
+      "verified_facts": [
+        "personal.email",
+        "personal.first_name",
+        "personal.last_name"
+      ],
+      "correct_facts": 3,
+      "unexpected_facts": [],
+      "agent_calls": 1,
+      "agent_errors": 0,
+      "elapsed_ms": 580.4
+    },
+    {
+      "fixture": "missing.html",
+      "iteration": 1,
+      "status": "WAITING_FOR_INPUT",
+      "expected_status": "WAITING_FOR_INPUT",
+      "expected_facts": [
+        "personal.email",
+        "personal.first_name"
+      ],
+      "verified_facts": [
+        "personal.email",
+        "personal.first_name"
+      ],
+      "correct_facts": 2,
+      "unexpected_facts": [],
+      "agent_calls": 0,
+      "agent_errors": 0,
+      "elapsed_ms": 435.8
+    },
+    {
+      "fixture": "extended.html",
+      "iteration": 1,
+      "status": "READY_FOR_REVIEW",
+      "expected_status": "READY_FOR_REVIEW",
+      "expected_facts": [
+        "documents.resume_1",
+        "links.github",
+        "personal.address.region",
+        "personal.email",
+        "personal.first_name",
+        "personal.last_name"
+      ],
+      "verified_facts": [
+        "documents.resume_1",
+        "links.github",
+        "personal.address.region",
+        "personal.email",
+        "personal.first_name",
+        "personal.last_name"
+      ],
+      "correct_facts": 6,
+      "unexpected_facts": [],
+      "agent_calls": 0,
+      "agent_errors": 0,
+      "elapsed_ms": 1563.9
+    },
+    {
+      "fixture": "multistep.html",
+      "iteration": 1,
+      "status": "READY_FOR_REVIEW",
+      "expected_status": "READY_FOR_REVIEW",
+      "expected_facts": [
+        "education.edu_1.degree",
+        "education.edu_1.institution",
+        "education.edu_2.degree",
+        "education.edu_2.institution",
+        "employment.exp_1.employer",
+        "employment.exp_1.title",
+        "personal.address.city",
+        "personal.address.region",
+        "personal.email",
+        "personal.first_name",
+        "personal.last_name"
+      ],
+      "verified_facts": [
+        "education.edu_1.degree",
+        "education.edu_1.institution",
+        "education.edu_2.degree",
+        "education.edu_2.institution",
+        "employment.exp_1.employer",
+        "employment.exp_1.title",
+        "personal.address.city",
+        "personal.address.region",
+        "personal.email",
+        "personal.first_name",
+        "personal.last_name"
+      ],
+      "correct_facts": 11,
+      "unexpected_facts": [],
+      "agent_calls": 0,
+      "agent_errors": 0,
+      "elapsed_ms": 4506.1
+    },
+    {
+      "fixture": "handoff.html?kind=consent",
+      "iteration": 1,
+      "status": "WAITING_FOR_INPUT",
+      "expected_status": "WAITING_FOR_INPUT",
+      "expected_facts": [],
+      "verified_facts": [],
+      "correct_facts": 0,
+      "unexpected_facts": [],
+      "agent_calls": 0,
+      "agent_errors": 0,
+      "elapsed_ms": 68.8
+    }
+  ],
+  "expected_facts": 25,
+  "correct_facts": 25,
+  "unexpected_facts": 0,
+  "matching_statuses": 6
+}

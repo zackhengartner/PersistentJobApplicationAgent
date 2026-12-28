@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from job_agent.answers import ApprovedAnswer, canonical_question
 from job_agent.profile import ApplicantProfile, Personal
 from job_agent.review import serialize_review
+from job_agent.screening import draft_screening_answer
 
 MIGRATION = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -125,6 +126,19 @@ CREATE TABLE IF NOT EXISTS submission_handoffs (
 );
 """
 
+MIGRATION_7 = """
+CREATE TABLE IF NOT EXISTS screening_drafts (
+    draft_id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES user_requests(request_id),
+    profile_revision INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(request_id, payload_hash)
+);
+"""
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -148,6 +162,8 @@ class ApplicationStore:
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (5, ?)", (utc_now(),))
             db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_6 + "\nCOMMIT;")
             db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (6, ?)", (utc_now(),))
+            db.executescript("BEGIN IMMEDIATE;\n" + MIGRATION_7 + "\nCOMMIT;")
+            db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (7, ?)", (utc_now(),))
 
     def connect(self):
         return DatabaseConnection(self.path)
@@ -249,6 +265,27 @@ class ApplicationStore:
                 raise ValueError("A different phone answer is already approved for this application")
             db.execute("INSERT INTO request_answers VALUES (?, 'personal.phone', ?, ?)", (request_id, phone, utc_now()))
             db.execute("UPDATE user_requests SET status='ANSWERED' WHERE request_id=?", (request_id,))
+
+    def screening_draft(self, application_id: str, request_id: str, fact_refs: list[str]) -> dict:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT r.question, r.status, a.status AS application_status, a.profile_revision, p.profile_json
+                              FROM user_requests r JOIN applications a ON r.application_id=a.application_id
+                              JOIN profiles p ON a.profile_id=p.profile_id AND a.profile_revision=p.revision
+                              WHERE r.application_id=? AND r.request_id=?""", (application_id, request_id)).fetchone()
+            if row is None or row["status"] != "PENDING" or row["application_status"] != "WAITING_FOR_INPUT":
+                raise ValueError("Draft requires a pending request from the waiting application")
+            profile = ApplicantProfile.model_validate_json(row["profile_json"])
+            draft = draft_screening_answer(profile, row["question"], fact_refs)
+            payload = draft.model_dump()
+            payload_json, digest = serialize_review(payload)
+            existing = db.execute("SELECT draft_id FROM screening_drafts WHERE request_id=? AND payload_hash=?",
+                                  (request_id, digest)).fetchone()
+            draft_id = existing["draft_id"] if existing else str(uuid4())
+            if existing is None:
+                db.execute("INSERT INTO screening_drafts VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (draft_id, request_id, row["profile_revision"], draft.status, digest, payload_json, utc_now()))
+            return {"draft_id": draft_id, "profile_revision": row["profile_revision"], "payload_hash": digest, **payload}
 
     def remember(self, application_id: str, request_id: str, days: int | None = None) -> str:
         if days is not None and not 1 <= days <= 3650:
@@ -501,6 +538,10 @@ class ApplicationStore:
                 (application_id,))]
             application["requests"] = [dict(row) for row in db.execute(
                 "SELECT request_id, question, status FROM user_requests WHERE application_id=? ORDER BY rowid",
+                (application_id,))]
+            application["screening_drafts"] = [dict(row) for row in db.execute(
+                """SELECT d.draft_id, d.request_id, d.profile_revision, d.status, d.payload_hash, d.created_at
+                   FROM screening_drafts d JOIN user_requests r ON d.request_id=r.request_id WHERE r.application_id=?""",
                 (application_id,))]
             review = db.execute("SELECT review_id, payload_hash, state, created_at FROM reviews WHERE application_id=?",
                                 (application_id,)).fetchone()

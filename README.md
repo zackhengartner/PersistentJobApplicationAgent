@@ -22,10 +22,44 @@ uv run pytest
 Development checks:
 
 ```powershell
-uv run ruff check src tests
+uv run ruff check src tests evaluations
 uv run mypy src/job_agent
 uv run pytest
 ```
+
+## Agent providers and benchmarks
+
+The default remains deterministic. The optional mock provider demonstrates alternate field-label resolution through the same policy gateway:
+
+```powershell
+uv run job-agent demo profiles/example.synthetic.json http://127.0.0.1:8765/ambiguous.html --mock-agent
+```
+
+For an already installed local Ollama server and explicit model tag:
+
+```powershell
+uv run job-agent demo profiles/example.synthetic.json http://127.0.0.1:8765/ambiguous.html --ollama-model qwen3:4b
+```
+
+The provider receives field labels and permitted fact references. It does not receive the actual applicant profile values. `--model-context`, `--model-max-tokens`, `--model-timeout`, and `--ollama-port` configure bounded local inference.
+
+To run the six-fixture headless benchmark:
+
+```powershell
+uv run python evaluations/runner.py --provider deterministic --output evaluations/reports/deterministic.json
+uv run python evaluations/runner.py --provider mock --output evaluations/reports/mock.json
+uv run python evaluations/runner.py --provider ollama --model qwen3:4b --output evaluations/reports/qwen3-4b.json
+```
+
+See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for the versioned proposal contract and a custom Python agent example.
+
+If a pending screening question asks for relevant experience, preview a factual extract from selected verified employment or project descriptions:
+
+```powershell
+uv run job-agent draft $application REQUEST_ID --fact-ref employment.exp_1.description
+```
+
+The preview records its source references and hash. It abstains if the question is unsupported or the selected profile description is absent. The draft remains a separate local preview requiring human review and does not automatically fill the screening form.
 
 The draft is filled using exact verified labels. Unknown required fields cause `WAITING_FOR_INPUT`. The CLI prints fact references and stops at review. Real ATS adapters are planned.
 

@@ -6,12 +6,19 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from job_agent.agents import (
+    AgentContext,
+    AgentField,
+    ApplicationAgent,
+    MapDecision,
+    validate_decision,
+)
 from job_agent.browser import (
     FixtureGateway,
     ManualHandoffRequired,
     StaleObservationError,
 )
-from job_agent.mapping import Binding, FieldObservation
+from job_agent.mapping import Binding, FieldObservation, agent_candidates
 from job_agent.profile import ApplicantProfile
 
 
@@ -26,16 +33,19 @@ class ApplicationState(TypedDict, total=False):
     action_count: int
     retries: int
     manual_handoff: bool
+    agent_calls: int
+    agent_errors: int
 
 
 def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
                    record_action: Callable[[str, str], None] | None = None,
-                   checkpointer=None):
+                   checkpointer=None, agent: ApplicationAgent | None = None):
     if gateway.profile != profile:
         raise ValueError("Workflow and gateway must use the same pinned profile")
     def initialize(state: ApplicationState) -> ApplicationState:
         return {"fields": [], "bindings": [], "current_bindings": [], "missing": [],
-                "status": "RUNNING", "rounds": 0, "action_count": 0, "retries": 0, "manual_handoff": False}
+                "status": "RUNNING", "rounds": 0, "action_count": 0, "retries": 0, "manual_handoff": False,
+                "agent_calls": 0, "agent_errors": 0}
 
     def observe(state: ApplicationState) -> ApplicationState:
         blockers = gateway.manual_blockers()
@@ -80,6 +90,41 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
         if not state["fields"]:
             missing.append("No supported form controls observed")
         return {"current_bindings": bindings, "missing": missing}
+
+    def agent_resolve(state: ApplicationState) -> ApplicationState:
+        if agent is None or state["agent_calls"] >= 3:
+            return {}
+        fields = [FieldObservation.model_validate(value) for value in state["fields"]]
+        counts = Counter(identity(field) for field in fields)
+        candidates: list[AgentField] = []
+        sources: dict[str, FieldObservation] = {}
+        for field in fields:
+            if gateway.map_binding(field) is not None or counts[identity(field)] != 1:
+                continue
+            keys = agent_candidates(field, profile)
+            if keys and len(field.label) <= 160:
+                field_id = f"f_{len(candidates) + 1}"
+                candidates.append(AgentField(field_id=field_id, label=field.label, kind=field.kind,
+                                             required=field.required, candidate_fact_keys=keys))
+                sources[field_id] = field
+            if len(candidates) >= 24:
+                break
+        if not candidates:
+            return {}
+        context = AgentContext(fields=candidates)
+        calls, errors = state["agent_calls"], state["agent_errors"]
+        for _ in range(min(2, 3 - calls)):
+            calls += 1
+            try:
+                decision = validate_decision(agent.decide(context), context)
+                if isinstance(decision, MapDecision):
+                    gateway.authorize_agent_mappings([(sources[item.field_id], item.profile_key)
+                                                      for item in decision.arguments.bindings])
+                break
+            except Exception:
+                # Provider output is untrusted. A failed proposal leaves deterministic bindings in place.
+                errors += 1
+        return {**plan(state), "agent_calls": calls, "agent_errors": errors}
 
     def execute(state: ApplicationState) -> ApplicationState:
         gateway.begin_execution()
@@ -170,6 +215,8 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
     graph.add_node("initialize", initialize)
     graph.add_node("observe", observe)
     graph.add_node("plan", plan)
+    if agent is not None:
+        graph.add_node("agent_resolve", agent_resolve)
     graph.add_node("execute", execute)
     graph.add_node("validate", validate)
     graph.add_node("advance", advance)
@@ -179,7 +226,11 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
     waiting = "await_input" if checkpointer is not None else END
     graph.add_conditional_edges("observe", lambda state: state["status"],
                                 {"REVIEW_SCREEN": "finalize", "RUNNING": "plan", "WAITING_FOR_INPUT": waiting})
-    graph.add_edge("plan", "execute")
+    if agent is None:
+        graph.add_edge("plan", "execute")
+    else:
+        graph.add_edge("plan", "agent_resolve")
+        graph.add_edge("agent_resolve", "execute")
     graph.add_conditional_edges("execute", lambda state: state["status"],
                                 {"REOBSERVE": "observe", "VALIDATE": "validate", "WAITING_FOR_INPUT": waiting})
     graph.add_conditional_edges("advance", lambda state: state["status"], {"RUNNING": "observe", "WAITING_FOR_INPUT": waiting})
