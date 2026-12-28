@@ -1,8 +1,11 @@
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Page
 
-from job_agent.mapping import Binding, FieldObservation
+from job_agent.documents import load_document
+from job_agent.mapping import Binding, FieldObservation, map_field
+from job_agent.profile import ApplicantProfile
 
 
 def origin(url: str) -> tuple[str, str, int | None]:
@@ -15,9 +18,29 @@ def origin(url: str) -> tuple[str, str, int | None]:
 
 
 class FixtureGateway:
-    def __init__(self, page: Page, approved_url: str):
+    name = "generic-fixture"
+
+    @staticmethod
+    def matches(url: str) -> bool:
+        try:
+            origin(url)
+        except ValueError:
+            return False
+        return True
+
+    def __init__(self, page: Page, approved_url: str, profile: ApplicantProfile,
+                 document_root: Path | None = None):
         self.page = page
         self.approved_origin = origin(approved_url)
+        self.profile = profile
+        self.document_root = document_root
+        self.stage = "OBSERVE"
+
+    def begin_execution(self) -> None:
+        if self.stage != "OBSERVE":
+            raise ValueError("Execution requires an observed application")
+        self.check_origin()
+        self.stage = "EXECUTE"
 
     def check_origin(self) -> None:
         if origin(self.page.url) != self.approved_origin:
@@ -30,29 +53,76 @@ class FixtureGateway:
             if not control.is_visible() or not control.is_enabled():
                 continue
             data = control.evaluate("""element => ({
-                label: Array.from(element.labels || []).map(label => label.innerText).join(' ').trim(),
+                label: (element.getAttribute('aria-label') || Array.from(element.labels || []).map(label => label.innerText).join(' ')).trim(),
                 kind: element.type,
-                required: element.required
+                required: element.required || element.getAttribute('aria-required') === 'true',
+                has_value: element.type === 'checkbox' || element.type === 'radio' ? element.checked : Boolean(element.value),
+                options: Array.from(element.options || []).filter(option => !option.disabled && option.value).map(option => option.label)
             })""")
             fields.append(FieldObservation.model_validate(data))
         return fields
 
     def fill(self, binding: Binding) -> None:
+        if self.stage != "EXECUTE":
+            raise ValueError("Field writes are permitted only during execution")
         self.check_origin()
+        fields = [field for field in self.observe() if field.label == binding.label]
+        if len(fields) != 1 or map_field(fields[0], self.profile, self.document_root is not None) != binding:
+            raise ValueError("Binding does not match a current verified profile fact")
         control = self.page.get_by_label(binding.label, exact=True)
-        if control.count() != 1 or not control.is_visible() or not control.is_editable():
+        if control.count() != 1 or not control.is_visible() or not control.is_enabled():
             raise ValueError(f"Ambiguous or unavailable field: {binding.label}")
-        if control.evaluate("element => element.type") not in {"text", "email", "tel"}:
+        if control.evaluate("element => element.type") != binding.kind:
             raise ValueError("Unsupported control")
-        control.fill(binding.value)
-        if control.input_value() != binding.value:
+        if binding.kind == "file":
+            self._upload(control, binding)
+        else:
+            if not control.is_editable():
+                raise ValueError("Field is read-only")
+            if control.input_value():
+                if self._read_value(control, binding) != binding.value:
+                    raise ValueError(f"Existing value conflicts with profile: {binding.label}")
+            elif binding.kind == "select-one":
+                control.select_option(label=binding.value)
+            else:
+                control.fill(binding.value)
+        if self._read_value(control, binding) != binding.value:
             raise ValueError(f"Read-back mismatch: {binding.label}")
 
+    def _document_metadata(self, binding: Binding):
+        return next(doc for doc in self.profile.documents if doc.id == binding.value)
+
+    def _upload(self, control, binding: Binding) -> None:
+        if self.document_root is None:
+            raise ValueError("Document root must be explicitly approved")
+        if control.evaluate("element => element.files.length"):
+            raise ValueError("Existing uploaded file requires manual review")
+        document = self._document_metadata(binding)
+        name, content = load_document(document, self.document_root)
+        control.set_input_files({"name": name, "mimeType": "application/pdf", "buffer": content})
+
+    def _read_value(self, control, binding: Binding) -> str:
+        if binding.kind == "file":
+            document = self._document_metadata(binding)
+            actual_hash = control.evaluate("""async element => {
+                if (element.files.length !== 1) return null;
+                const bytes = await element.files[0].arrayBuffer();
+                const digest = await crypto.subtle.digest('SHA-256', bytes);
+                return Array.from(new Uint8Array(digest), x => x.toString(16).padStart(2, '0')).join('');
+            }""")
+            return document.id if actual_hash == document.sha256 else ""
+        if binding.kind == "select-one":
+            return control.evaluate("element => element.selectedOptions[0]?.label || ''")
+        return control.input_value()
+
     def review(self, bindings: list[Binding]) -> None:
+        if self.stage != "EXECUTE":
+            raise ValueError("Review requires completed execution")
         self.check_origin()
+        self.stage = "REVIEW"
         for binding in bindings:
             control = self.page.get_by_label(binding.label, exact=True)
-            if control.count() != 1 or control.input_value() != binding.value:
+            if control.count() != 1 or self._read_value(control, binding) != binding.value:
                 raise ValueError(f"Review mismatch: {binding.label}")
             if not control.evaluate("element => element.validity.valid"):
                 raise ValueError(f"Invalid value: {binding.label}")

@@ -10,6 +10,7 @@ from playwright.sync_api import sync_playwright
 
 from job_agent.browser import FixtureGateway, origin
 from job_agent.cli import main
+from job_agent.mapping import Binding
 from job_agent.profile import ApplicantProfile
 from job_agent.workflow import build_workflow
 
@@ -37,7 +38,7 @@ def test_fixture_reaches_review_or_waits(fixture_url, missing_required):
         page.goto(fixture_url)
         if missing_required:
             page.locator("#phone").evaluate("element => element.required = true")
-        result = build_workflow(FixtureGateway(page, fixture_url), profile).invoke({})
+        result = build_workflow(FixtureGateway(page, fixture_url, profile), profile).invoke({})
         assert result["status"] == ("WAITING_FOR_INPUT" if missing_required else "READY_FOR_REVIEW")
         assert page.locator("#first").input_value() == "Alex"
         assert page.locator("#email").input_value() == "alex@example.invalid"
@@ -50,6 +51,31 @@ def test_fixture_reaches_review_or_waits(fixture_url, missing_required):
 def test_non_fixture_origin_rejected():
     with pytest.raises(ValueError):
         origin("https://example.com/application")
+
+
+@pytest.mark.parametrize("approve_root", [False, True])
+def test_extended_fixture_upload_and_select(fixture_url, approve_root):
+    profile = ApplicantProfile.load(Path("profiles/example.synthetic.json"))
+    url = fixture_url.replace("application.html", "extended.html")
+    root = Path("tests/fixtures/documents") if approve_root else None
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(url)
+        gateway = FixtureGateway(page, url, profile, root)
+        forged = FixtureGateway(page, url, profile, root)
+        forged.begin_execution()
+        with pytest.raises(ValueError, match="verified profile fact"):
+            forged.fill(Binding(label="First name", fact_key="personal.first_name", value="Invented"))
+        result = build_workflow(gateway, profile).invoke({})
+        assert result["status"] == ("READY_FOR_REVIEW" if approve_root else "WAITING_FOR_INPUT")
+        assert page.locator("#region").input_value() == "OH"
+        assert page.locator("#authorization").input_value() == ""
+        assert page.locator("#resume").evaluate("e => e.files.length") == int(approve_root)
+        assert page.locator("#submit").is_disabled()
+        with pytest.raises(ValueError, match="only during execution"):
+            gateway.fill(Binding(label="First name", fact_key="personal.first_name", value="Invented"))
+        browser.close()
 
 
 def test_cli_stores_browser_result(fixture_url, tmp_path, monkeypatch, capsys):

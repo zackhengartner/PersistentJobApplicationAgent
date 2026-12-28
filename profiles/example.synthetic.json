@@ -1,11 +1,18 @@
 {
   "schema_version": 1,
   "profile_id": "demo-applicant",
-  "profile_revision": 1,
+  "profile_revision": 2,
   "personal": {
     "first_name": "Alex",
     "last_name": "Example",
     "email": "alex@example.invalid",
-    "phone": null
-  }
+    "phone": null,
+    "address": {"city": "Toledo", "region": "Ohio", "country": "US", "postal_code": null}
+  },
+  "links": {"github": "https://example.invalid/alex"},
+  "education": [{"id": "edu_1", "institution": "Example University", "degree": "Bachelor of Science", "field_of_study": "Computer Science", "start_date": "2023-08", "end_date": "2027-12", "is_current": true}],
+  "employment": [{"id": "exp_1", "employer": "Example Software Company", "title": "Software Engineering Intern", "start_date": "2026-05", "end_date": "2026-08"}],
+  "skills": ["Python", "Git"],
+  "documents": [{"id": "resume_1", "kind": "resume", "relative_path": "resume.synthetic.pdf", "label": "Synthetic engineering resume", "sha256": "4a68bebb8eb79a5a7e164082598d5441cac1055dbc55ef6a96bb34fc3f9c6b54"}],
+  "eligibility": {"work_authorization": [], "sponsorship_required": null, "future_sponsorship_required": null}
 }

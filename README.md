@@ -19,7 +19,15 @@ uv run job-agent profiles/example.synthetic.json http://127.0.0.1:8765/applicati
 uv run pytest
 ```
 
-The draft is filled using exact verified labels. Unknown required fields cause `WAITING_FOR_INPUT`. The CLI prints fact references and never clicks a submit control. Durable resumption, document uploads and real ATS adapters are planned.
+The draft is filled using exact verified labels. Unknown required fields cause `WAITING_FOR_INPUT`. The CLI prints fact references and stops at review. Durable resumption and real ATS adapters are planned.
+
+To exercise a select, URL input, and synthetic PDF upload, run:
+
+```powershell
+uv run job-agent demo profiles/example.synthetic.json http://127.0.0.1:8765/extended.html --document-root tests/fixtures/documents
+```
+
+Document uploads require an explicit local root and an exact SHA-256 hash in the profile. The executor checks the PDF bytes before upload and verifies the selected file hash afterward. Multiple candidate resumes, absent approval, or missing hashes leave a required file field awaiting input.
 
 ## Stored applications
 

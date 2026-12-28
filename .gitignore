@@ -11,3 +11,5 @@ screenshots/
 profiles/*
 !profiles/example.synthetic.json
 application-data/
+*.pdf
+!tests/fixtures/documents/resume.synthetic.pdf

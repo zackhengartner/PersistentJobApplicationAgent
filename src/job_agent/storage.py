@@ -1,4 +1,3 @@
-import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,7 +78,7 @@ class ApplicationStore:
             if stored is None:
                 db.execute("INSERT INTO profiles VALUES (?, ?, ?, ?)",
                            (profile.profile_id, profile.profile_revision, profile_json, now))
-            elif json.loads(stored["profile_json"]) != json.loads(profile_json):
+            elif ApplicantProfile.model_validate_json(stored["profile_json"]) != profile:
                 raise ValueError("Profile revision already exists with different facts")
             db.execute(
                 """INSERT INTO applications VALUES (?, ?, ?, ?, ?, 'CREATED', ?, ?, NULL)""",

@@ -20,7 +20,7 @@ def test_application_records_survive_reopening(tmp_path):
 
     result = ApplicationStore(path).show(application_id)
     assert result["status"] == "WAITING_FOR_INPUT"
-    assert result["profile_revision"] == 1
+    assert result["profile_revision"] == profile.profile_revision
     assert result["actions"][0]["fact_key"] == "personal.first_name"
     assert result["requests"][0]["question"] == "Phone number"
     assert result["requests"][0]["status"] == "PENDING"

@@ -1,3 +1,4 @@
+from collections import Counter
 from collections.abc import Callable
 from typing import TypedDict
 
@@ -23,8 +24,11 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
     def plan(state: ApplicationState) -> ApplicationState:
         bindings = []
         missing = []
+        labels = Counter(field.label for field in state["fields"])
         for field in state["fields"]:
-            binding = map_field(field, profile)
+            binding = None
+            if field.label and labels[field.label] == 1:
+                binding = map_field(field, profile, gateway.document_root is not None)
             if binding:
                 bindings.append(binding)
             elif field.required:
@@ -34,6 +38,7 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
         return {"bindings": bindings, "missing": missing}
 
     def execute(state: ApplicationState) -> ApplicationState:
+        gateway.begin_execution()
         for binding in state["bindings"]:
             gateway.fill(binding)
             if record_action is not None:
@@ -42,7 +47,14 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
 
     def validate(state: ApplicationState) -> ApplicationState:
         gateway.review(state["bindings"])
-        return {"status": "WAITING_FOR_INPUT" if state["missing"] else "READY_FOR_REVIEW"}
+        verified_labels = {binding.label for binding in state["bindings"]}
+        missing = list(state["missing"])
+        for field in gateway.observe():
+            if field.required and field.label not in verified_labels:
+                question = field.label or "Unlabeled required field"
+                if question not in missing:
+                    missing.append(question)
+        return {"missing": missing, "status": "WAITING_FOR_INPUT" if missing else "READY_FOR_REVIEW"}
 
     graph = StateGraph(ApplicationState)
     graph.add_node("observe", observe)

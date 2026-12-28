@@ -7,7 +7,8 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from job_agent.browser import FixtureGateway, origin
+from job_agent.adapters import AdapterRegistry
+from job_agent.browser import origin
 from job_agent.profile import ApplicantProfile
 from job_agent.storage import ApplicationStore
 from job_agent.workflow import build_workflow
@@ -15,7 +16,8 @@ from job_agent.workflow import build_workflow
 
 def run_browser(profile: ApplicantProfile, url: str, headless: bool,
                 record_action: Callable[[str], None] | None = None,
-                record_result: Callable[[str, list[str]], None] | None = None) -> dict:
+                record_result: Callable[[str, list[str]], None] | None = None,
+                document_root: Path | None = None) -> dict:
     approved_origin = origin(url)
 
     def allow_fixture(route):
@@ -34,7 +36,8 @@ def run_browser(profile: ApplicantProfile, url: str, headless: bool,
         context.route("**/*", allow_fixture)
         page = context.new_page()
         page.goto(url)
-        result = build_workflow(FixtureGateway(page, url), profile, record_action).invoke({})
+        gateway = AdapterRegistry().open(page, url, profile, document_root)
+        result = build_workflow(gateway, profile, record_action).invoke({})
         summary = {"status": result["status"], "missing": result["missing"],
                    "filled": [b.fact_key for b in result["bindings"]]}
         if record_result is not None:
@@ -61,9 +64,11 @@ def main() -> None:
         command.add_argument("profile", type=Path)
         command.add_argument("url")
     demo.add_argument("--headless", action="store_true")
+    demo.add_argument("--document-root", type=Path)
     run = commands.add_parser("run", help="Run an application by ID")
     run.add_argument("application_id")
     run.add_argument("--headless", action="store_true")
+    run.add_argument("--document-root", type=Path)
     show = commands.add_parser("show", help="Inspect stored application status")
     show.add_argument("application_id")
 
@@ -72,7 +77,8 @@ def main() -> None:
         arguments.insert(0, "demo")
     args = parser.parse_args(arguments)
     if args.command == "demo":
-        run_browser(ApplicantProfile.load(args.profile), args.url, args.headless)
+        run_browser(ApplicantProfile.load(args.profile), args.url, args.headless,
+                    document_root=args.document_root)
         return
 
     store = ApplicationStore(args.database)
@@ -86,7 +92,8 @@ def main() -> None:
         try:
             run_browser(profile, url, args.headless,
                         lambda fact: store.record_action(args.application_id, fact),
-                        lambda status, missing: store.finish(args.application_id, status, missing))
+                        lambda status, missing: store.finish(args.application_id, status, missing),
+                        document_root=args.document_root)
         except BaseException as error:
             store.fail(args.application_id, type(error).__name__)
             raise

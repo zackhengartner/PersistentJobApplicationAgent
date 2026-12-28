@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Extended synthetic application</title></head>
+<body>
+  <h1>Example Software — Extended synthetic application</h1>
+  <form>
+    <p><label for="first">First name</label> <input id="first" required></p>
+    <p><label for="last">Last name</label> <input id="last" required></p>
+    <p><label for="email">Email address</label> <input id="email" type="email" required></p>
+    <p><label for="region">Region</label> <select id="region" required>
+      <option value="">Select a region</option><option value="OH">Ohio</option><option value="MI">Michigan</option>
+    </select></p>
+    <p><label for="github">GitHub</label> <input id="github" type="url"></p>
+    <p><label for="resume">Resume (PDF)</label> <input id="resume" type="file" accept="application/pdf" required></p>
+    <p><label for="authorization">Are you legally authorized to work in this country?</label>
+      <select id="authorization"><option value="">Select an answer</option><option>Yes</option><option>No</option></select></p>
+    <button type="button" id="submit" disabled>Submit application (disabled fixture)</button>
+  </form>
+</body>
+</html>
