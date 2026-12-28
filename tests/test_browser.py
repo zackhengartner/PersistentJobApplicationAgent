@@ -1,3 +1,5 @@
+import json
+import sys
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -7,6 +9,7 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 from job_agent.browser import FixtureGateway, origin
+from job_agent.cli import main
 from job_agent.profile import ApplicantProfile
 from job_agent.workflow import build_workflow
 
@@ -47,3 +50,23 @@ def test_fixture_reaches_review_or_waits(fixture_url, missing_required):
 def test_non_fixture_origin_rejected():
     with pytest.raises(ValueError):
         origin("https://example.com/application")
+
+
+def test_cli_stores_browser_result(fixture_url, tmp_path, monkeypatch, capsys):
+    database = tmp_path / "applications.sqlite3"
+    base = ["job-agent", "--database", str(database)]
+    monkeypatch.setattr(sys, "argv", base + ["create", "profiles/example.synthetic.json", fixture_url])
+    main()
+    application_id = capsys.readouterr().out.strip()
+
+    monkeypatch.setattr(sys, "argv", base + ["run", application_id, "--headless"])
+    main()
+    assert json.loads(capsys.readouterr().out)["status"] == "READY_FOR_REVIEW"
+
+    monkeypatch.setattr(sys, "argv", base + ["show", application_id])
+    main()
+    stored = json.loads(capsys.readouterr().out)
+    assert stored["status"] == "READY_FOR_REVIEW"
+    assert [action["fact_key"] for action in stored["actions"]] == [
+        "personal.first_name", "personal.last_name", "personal.email"
+    ]

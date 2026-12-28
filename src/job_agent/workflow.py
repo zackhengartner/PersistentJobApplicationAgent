@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -14,7 +15,8 @@ class ApplicationState(TypedDict, total=False):
     status: str
 
 
-def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile):
+def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile,
+                   record_action: Callable[[str], None] | None = None):
     def observe(state: ApplicationState) -> ApplicationState:
         return {"fields": gateway.observe()}
 
@@ -34,6 +36,8 @@ def build_workflow(gateway: FixtureGateway, profile: ApplicantProfile):
     def execute(state: ApplicationState) -> ApplicationState:
         for binding in state["bindings"]:
             gateway.fill(binding)
+            if record_action is not None:
+                record_action(binding.fact_key)
         return {}
 
     def validate(state: ApplicationState) -> ApplicationState:
